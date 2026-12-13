@@ -119,6 +119,37 @@ class TestExample(unittest.TestCase):
         self.assertNotEqual(3, int(readings["mode"][1]))
         self.assertTrue(np.isfinite(plate.fe.w.numpy()).all())
 
+    def test_a_one_world_plate_touches_its_pads_and_never_its_bed(self):
+        # One world builds the bed on the world body, where MuJoCo has no body pair to exclude; a scene past Newton's
+        # exact collision-mask compile (forced here, as a 256-shape cell would) is left to masks that let the pair be.
+        from unittest import mock
+
+        import newton._src.solvers.mujoco.solver_mujoco as solver_mujoco
+
+        ex = _example()
+        with mock.patch.object(solver_mujoco, "NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT", 0):
+            sim = ex.build(1)
+        drive = ex.PadDrive(sim, np.array([0.0]))
+        plate = sim["plate"].entity
+        solver = sim.scene.program.mujoco_solver
+        shape_of = solver.mjc_geom_to_newton_shape.numpy()[0]
+        labels = [str(s).rsplit("/", 1)[-1] for s in sim.model.shape_label]
+        substeps = int(sim.pipeline.substeps)
+        touched = {"bed": 0, "pad_top": 0, "pad_bottom": 0}
+        for _ in range(int((ex.CLOSE_TIME + ex.DWELL_TIME + 0.2) / (substeps * 2e-3))):
+            sim.run(1)
+            drive.read(substeps)
+            data = solver.mjw_data
+            for a, b in data.contact.geom.numpy()[: int(data.nacon.numpy()[0])]:
+                pair = {labels[shape_of[a]], labels[shape_of[b]]}
+                if "plate" in pair and len(pair) == 2:
+                    other = (pair - {"plate"}).pop()
+                    touched[other] = touched.get(other, 0) + 1
+        self.assertEqual(0, touched["bed"])
+        self.assertGreater(touched["pad_top"], 0)
+        self.assertGreater(touched["pad_bottom"], 0)
+        self.assertEqual(1, int(plate.readings()["mode"][0]))
+
 
 if __name__ == "__main__":
     unittest.main()

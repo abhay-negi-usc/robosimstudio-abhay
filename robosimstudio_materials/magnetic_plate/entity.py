@@ -865,6 +865,7 @@ class EntityMagneticPlate(EntityRigid):
         shape_of = solver.mjc_geom_to_newton_shape.numpy()[0]
         body_of = self._model.shape_body.numpy()
         mine = {int(s) for s in self._model_shapes()}
+        self._exclude_filtered(solver, shape_of, mine)
         self._is_p = wp.array([1 if int(s) in mine else 0 for s in shape_of], dtype=int, device=dev)
         fingers = getattr(self, "_finger_bodies", [])
         rows = getattr(self, "_weld_rows", [])
@@ -903,6 +904,27 @@ class EntityMagneticPlate(EntityRigid):
         )
         pipeline.invalidate_graph()
         self.pipeline = pipeline
+
+    def _exclude_filtered(self, solver, shape_of: np.ndarray, mine: set[int]) -> None:
+        """Exclude in MuJoCo's own pair table every pair of the plate's geoms that Newton filters.
+
+        Newton hands MuJoCo its filters as body excludes and contype masks. A shape on the world body (a one-world
+        build's static bed) has no body to exclude, and a scene past Newton's exact mask compile gets masks that may
+        let the pair collide: the plate then rests on the bed it was built not to touch.
+        """
+        geoms = np.flatnonzero(shape_of >= 0)
+        is_mine = np.isin(shape_of[geoms], list(mine))
+        a, b = np.meshgrid(geoms[is_mine], geoms[~is_mine], indexing="ij")
+        pairs = np.sort(np.stack([a.ravel(), b.ravel()], axis=1), axis=1)
+        pairs = pairs[self._model.shape_collision_filter_mask(shape_of[pairs].astype(np.int64))]
+        mjm = solver.mjw_model
+        for table, ids in ((mjm.nxn_geom_pair, mjm.nxn_pairid), (mjm.nxn_geom_pair_filtered, mjm.nxn_pairid_filtered)):
+            at = {tuple(p): k for k, p in enumerate(table.numpy().tolist())}
+            rows = [at[p] for p in map(tuple, pairs.tolist()) if p in at]
+            if rows:
+                pid = ids.numpy()
+                pid[rows, 0] = -2  # MuJoCo Warp's excluded contact; a collision sensor's column is left alone
+                ids.assign(pid)
 
     def _model_shapes(self) -> np.ndarray:
         model = self._model
