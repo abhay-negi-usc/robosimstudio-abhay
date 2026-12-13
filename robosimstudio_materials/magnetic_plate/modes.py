@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""What a world's plate is doing: seated on the bed, gripped, or dropped.
+"""What a world's plate is doing: seated on the bed, gripped, dropped, or faulted.
 
 One transition function, written once as a Warp function so the entity's kernel and the CPU test run the
 same code. The numbers it takes are placeholders until the real gripper is measured.
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import warp as wp
 
-__all__ = ["DROPPED", "GRIPPED", "SEATED", "next_mode"]
+__all__ = ["DROPPED", "FAULT", "GRIPPED", "SEATED", "next_mode"]
 
 SEATED = wp.constant(0)
 """Held on the bed by the seat spring; the finite elements idle."""
@@ -17,6 +17,8 @@ GRIPPED = wp.constant(1)
 """Pinched between two pads: the patch holds the finite elements, whose reaction loads the proxy body."""
 DROPPED = wp.constant(2)
 """Let go while nothing held it to the bed. Terminal until a reset."""
+FAULT = wp.constant(3)
+"""The world's plate went non-finite: it puts nothing on the proxy body and its elements idle. Terminal until a reset."""
 
 
 @wp.func

@@ -6,7 +6,7 @@ after it (grippers, arms) and with nothing built before it (the bed). ``P`` is t
 bending lives in :mod:`~robosimstudio_materials.magnetic_plate.fe`, in ``P``'s frame, and reaches the rest of
 the scene only through ``P``'s contacts and the wrench the finite elements put on it.
 
-Each world is in one of three modes (:mod:`~robosimstudio_materials.magnetic_plate.modes`):
+Each world is in one of four modes (:mod:`~robosimstudio_materials.magnetic_plate.modes`):
 
 * ``SEATED``: a six-degree-of-freedom spring holds ``P`` where it was built, the finite elements idle.
 * ``GRIPPED``: pads touch ``P`` from both faces. The contact patch (found from the contacts, in ``P``'s
@@ -15,6 +15,8 @@ Each world is in one of three modes (:mod:`~robosimstudio_materials.magnetic_pla
   In the plane, the attached nodes hold ``P`` by a stick spring that lets go at mu times their load on the
   bed. Carrying is this mode with nothing attached.
 * ``DROPPED``: the pinch was lost with nothing attached. ``P`` falls; terminal until a reset.
+* ``FAULT``: the world's elements or ``P`` went non-finite. Nothing more goes onto ``P`` and the elements idle, so the
+  other worlds step on; terminal until that world is reset. ``readings()["faults"]`` counts the times per world.
 
 The contacts are read after every substep's solve, on the device, so a captured graph runs the whole thing.
 """
@@ -34,7 +36,7 @@ from robosimstudio.specs import ObjectSpec, Vec3
 from robosimstudio.specs.asset import ShapeSpec
 from robosimstudio.specs.params import REBUILD, RECAPTURE, ui
 from robosimstudio_materials.magnetic_plate import fe as FE
-from robosimstudio_materials.magnetic_plate.modes import DROPPED, GRIPPED, SEATED, next_mode
+from robosimstudio_materials.magnetic_plate.modes import DROPPED, FAULT, GRIPPED, SEATED, next_mode
 from robosimstudio_materials.magnetic_plate.spec import MagnetSpec, PlateSpec
 
 __all__ = ["EntityMagneticPlate", "MagneticPlateRef", "MagneticPlateSpec", "magnetic_plate"]
@@ -259,6 +261,32 @@ def _pose(
 
 
 @wp.kernel
+def _guard(
+    out: wp.array2d[float],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body: int,
+    bpw: int,
+    mode: wp.array[int],
+    faults: wp.array[int],
+):
+    # A world whose elements or proxy went non-finite is faulted, once, and reports nothing from then on.
+    w = wp.tid()
+    b = body + w * bpw
+    tf = body_q[b]
+    ok = wp.isfinite(wp.transform_get_translation(tf)) and wp.isfinite(wp.transform_get_rotation(tf))
+    ok = ok and wp.isfinite(body_qd[b])
+    for k in range(FE.N_OUT):
+        ok = ok and wp.isfinite(out[w, k])
+    if not ok and mode[w] != FAULT:
+        mode[w] = FAULT
+        faults[w] = faults[w] + 1
+    if mode[w] == FAULT:
+        for k in range(FE.N_OUT):
+            out[w, k] = 0.0
+
+
+@wp.kernel
 def _wrench(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
@@ -280,7 +308,7 @@ def _wrench(
 ):
     w = wp.tid()
     m = mode[w]
-    if m == DROPPED:
+    if m == DROPPED or m == FAULT:
         return
     b = body + w * bpw
     tf = body_q[b]
@@ -352,8 +380,9 @@ class MagneticPlateRef(Ref):
     __slots__ = ()
 
     def readings(self) -> dict[str, np.ndarray]:
-        """Per-world ``mode`` (0 seated, 1 gripped, 2 dropped), the force and torques the elements put on the
-        proxy body, the attached area [m^2], the magnet's pull [N] and the bed's load on the attached nodes [N]."""
+        """Per-world ``mode`` (0 seated, 1 gripped, 2 dropped, 3 faulted), the force and torques the elements put on
+        the proxy body, the attached area [m^2], the magnet's pull [N], the bed's load on the attached nodes [N] and
+        ``faults``, the times the world went non-finite since it was built."""
         return self.entity.readings()
 
 
@@ -390,6 +419,7 @@ class EntityMagneticPlate(EntityRigid):
         self._runs, self._fresh = zi(nw, 2), zi(nw)
         self._counts, self._box, self._patch = zi(nw, 2), zf(nw, 4), zf(nw, 4)
         self._seat, self._anchor = zf(nw, 7), zf(nw, 3)
+        self._faults = zi(nw)
         # Until a reset writes it again, the seat is where the spec stood the plate.
         declared = np.asarray(self._body_frame(self._placed(self._declared)), np.float32)[:7]
         self._seat.assign(np.tile(declared, (nw, 1)))
@@ -410,6 +440,10 @@ class EntityMagneticPlate(EntityRigid):
             inputs=[state.body_q, self.body, self._bpw, self._seat, self.mode, self._fresh, fe.bed, fe.bed_prev, fe.wpar],
         )  # fmt: skip
         fe.step()
+        wp.launch(
+            _guard, dim=nw, device=dev,
+            inputs=[fe.out, state.body_q, state.body_qd, self.body, self._bpw, self.mode, self._faults],
+        )  # fmt: skip
         wp.launch(
             _wrench, dim=nw, device=dev,
             inputs=[
@@ -504,4 +538,5 @@ class EntityMagneticPlate(EntityRigid):
             "attached_area": out[:, FE.OUT_ATTACHED].copy(),
             "pull": out[:, FE.OUT_PULL].copy(),
             "bed_load": out[:, FE.OUT_BED_LOAD].copy(),
+            "faults": self._faults.numpy().copy(),
         }
