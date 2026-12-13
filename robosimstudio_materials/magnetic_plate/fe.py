@@ -300,7 +300,16 @@ int cur = 0;
 for (int cyc = 0; cyc < cycles; ++cyc) {
 #if __MEMBRANE__
     {
-        const float* wf = sw[cur];
+        // the stress is frozen over the cycle, so it is solved for w at the cycle's middle, w + v tau / 2:
+        // solved for its start, it lags the plate by half a cycle, and the lag feeds a bent plate's own motion
+        const float half = 0.5f * (float)nsub * dt;
+#pragma unroll
+        for (int k = 0; k < MP_K; ++k) {
+            const int id = tid + k * MP_BD;
+            if (id < MP_NN) sqy[id] = sw[cur][id] + half * v[k];
+        }
+        __syncthreads();
+        const float* wf = sqy;
         // the compatibility source -E t (w_xx w_yy - w_xy^2) at the nodes
         for (int id = tid; id < MP_NN; id += MP_BD) {
             int j = id / MP_N, i = id - j * MP_N;
