@@ -194,6 +194,10 @@ const float D = gpar.data[0], nu = gpar.data[1], rt = gpar.data[2], zeta = gpar.
 const float Et = gpar.data[5], reach = gpar.data[6], dt = gpar.data[11];
 const int nsub = (int)gpar.data[12];
 const float peff = wpar.data[wid * 4 + 0], ell = wpar.data[wid * 4 + 1], gn = wpar.data[wid * 4 + 2];
+if (wpar.data[wid * 4 + 3] > 0.5f) {  // this world's plate is idle: nothing to step, nothing to report
+    if (tid < 8) out.data[wid * 8 + tid] = 0.0f;
+    return;
+}
 const float inv = 1.0f / (MP_H * MP_H), invh = 1.0f / MP_H, inv2h = 0.5f / MP_H, hh = 0.5f * MP_H;
 const float halfn = 0.5f * (float)(MP_N - 1);
 auto lnsinhc = [](float x) -> float {
@@ -533,7 +537,8 @@ class PlateFE:
 
     Per-world inputs, written by the caller before :meth:`step`: ``hold`` (the patch nodes), ``bed`` (the bed
     plane ``(b0, bx, by)`` in the plate's frame at the end of the step; the plane at the start is what the last
-    step ended at), ``wpar`` (pressure, decay, normal gravity) and ``mpose`` (the plate's place on the bed).
+    step ended at), ``wpar`` (pressure, decay, normal gravity, and 1 for a world whose plate is idle, which the step skips)
+    and ``mpose`` (the plate's place on the bed).
     Per-world outputs: ``out``, one row of ``OUT_*`` slots.
     """
 
