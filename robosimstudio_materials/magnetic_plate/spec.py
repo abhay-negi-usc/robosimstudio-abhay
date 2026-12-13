@@ -93,14 +93,13 @@ class PlateSpec:
         density: rho [kg/m^3].
         nodes: Nodes along each side. Measured against the 33-element Foppl-von Karman reference's clamped middle and
             corner pinches (force and moment, 0.5 to 20 mm of lift): 25 nodes within 6%, 17 within 15%.
-        mass_scale: Multiplier on the FE's inertia; weight and statics are unchanged. Measured in the example's 64
-            worlds at 25 nodes and a 2.6 kg proxy: 30 holds a 235 N pinch, and a 60 or 100 N one only at 10 with 12
-            membrane cycles, which costs 1.7 ms more a 2 ms step at 1024 gripped worlds.
+        mass_scale: Multiplier on the FE's inertia; weight and statics are unchanged. It also scales what the free
+            part of the plate feels of its body's acceleration. Measured in the example's 64 randomly gripped worlds
+            at 25 nodes: 30 keeps every world finite at 20 to 235 N of grip, three seeds each.
         damping: Viscous rate on the FE's own motion [1/s].
         membrane: Carry the Foppl-von Karman membrane stress. Off is linear Kirchhoff bending.
         membrane_cycles: Times a physics step the stress function is solved, for the middle of the interval it is
-            frozen over. Measured at 25 nodes, 30x mass and 2 ms steps: 4 and 8 match the reference alike; 8 kept 64
-            randomly gripped worlds finite at 235 N, 4 lost two.
+            frozen over. Measured at 25 nodes, 30x mass and 2 ms steps: 4 and 8 match the reference alike.
         membrane_stride: The Airy stress function lives on every this-many-th node (it is smooth, and its solve
             costs the cube of the grid's side).
         friction: Coulomb coefficient of the attached nodes on the bed.

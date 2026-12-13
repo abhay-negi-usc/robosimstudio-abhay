@@ -374,11 +374,12 @@ A flexible steel plate lies on a magnetic bed with its front edge 12 mm over the
 (19.8 x 7.9 mm, 4 kg, driven in position, 235 N of grip each, like a servo gripper) close on the middle of
 that edge in world 0 and on a corner in world 1, then lift at 2 cm/s. The clip is world 0, rendered headless.
 
-The plate is a proxy body the pads really touch (MuJoCo contacts with friction, nothing welded) and a
-Kirchhoff plate on a 25 x 25 node grid behind it, in its own frame, that holds the contact patch, bends,
-and feels the bed's magnet through a per-cell pressure that falls off with the gap. Its normal force and
-torque go onto the proxy body, so what the pads feel is read off their contacts, the way a force sensor behind
-them would: this script prints that reading beside the finite elements' own, as `F` (the lift force) and
+The plate is a proxy body of the sheet's own 0.26 kg that the pads really touch (MuJoCo contacts with
+friction) and that a weld holds to the pad with the stronger touch once they pinch it, up to what the pinch's
+friction can carry; behind it a Kirchhoff plate on a 25 x 25 node grid, in its own frame, holds the contact patch,
+bends, and feels the bed's magnet through a per-cell pressure that falls off with the gap. Its normal force and
+torque go onto the proxy body, so what the pads feel is read off their contacts and the weld, the way a force sensor
+behind them would: this script prints that reading beside the finite elements' own, as `F` (the lift force) and
 `tau` (the moment at a sensor 161.6 mm behind the pads) against the 100 N and 5 N m the real sensor can carry.
 
 Every number about the plate and the magnet is a placeholder (`rss.magnetic_plate`'s docstring says

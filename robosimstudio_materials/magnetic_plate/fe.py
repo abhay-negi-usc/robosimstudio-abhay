@@ -47,6 +47,7 @@ __all__ = [
     "OUT_BED_LOAD",
     "OUT_FZ",
     "OUT_PULL",
+    "OUT_SLOPE",
     "OUT_TAU_X",
     "OUT_TAU_Y",
     "PlateFE",
@@ -58,10 +59,10 @@ __all__ = [
     "stable_substeps",
 ]
 
-OUT_FZ, OUT_TAU_X, OUT_TAU_Y, OUT_ATTACHED, OUT_PULL, OUT_BED_LOAD = range(6)
+OUT_FZ, OUT_TAU_X, OUT_TAU_Y, OUT_ATTACHED, OUT_PULL, OUT_BED_LOAD, OUT_SLOPE = range(7)
 """Slots of the per-world output row: the force the plate puts on its body along the body's normal [N], the
-torques about the plate centre [N m], the attached area [m^2], the magnet's total pull [N] and the bed's normal
-load on the attached nodes [N]."""
+torques about the plate centre [N m], the attached area [m^2], the magnet's total pull [N], the bed's normal
+load on the attached nodes [N] and the largest slope of the plate in its body's frame at the end of the step."""
 N_OUT = 8
 
 
@@ -500,6 +501,11 @@ for (int k = 0; k < MP_K; ++k) {
     w_g.data[base + id] = wf[id];
     v_g.data[base + id] = v[k];
     if (hold[k] < 0.5f && wf[id] - (b0e + bxe * x + bye * y) <= ell) att += area_of(i, j);
+    if (hold[k] < 0.5f) {
+        const float sx = (i > 0 && i < MP_N - 1) ? (wf[id + 1] - wf[id - 1]) * inv2h : (i == 0 ? (wf[id + 1] - wf[id]) * invh : (wf[id] - wf[id - 1]) * invh);
+        const float sy = (j > 0 && j < MP_N - 1) ? (wf[id + MP_N] - wf[id - MP_N]) * inv2h : (j == 0 ? (wf[id + MP_N] - wf[id]) * invh : (wf[id] - wf[id - MP_N]) * invh);
+        atomicMax((int*)&red[6], __float_as_int(sqrtf(sx * sx + sy * sy)));
+    }
 }
 atomicAdd(&red[0], acF); atomicAdd(&red[1], acTx); atomicAdd(&red[2], acTy);
 atomicAdd(&red[3], att); atomicAdd(&red[4], acM); atomicAdd(&red[5], acB);
@@ -512,6 +518,7 @@ if (tid == 0) {
     out.data[wid * 8 + 3] = red[3];
     out.data[wid * 8 + 4] = red[4] * wgt;
     out.data[wid * 8 + 5] = red[5] * wgt;
+    out.data[wid * 8 + 6] = red[6];
 }
 """
 

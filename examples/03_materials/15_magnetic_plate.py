@@ -5,11 +5,12 @@ A flexible steel plate lies on a magnetic bed with its front edge 12 mm over the
 (19.8 x 7.9 mm, 4 kg, driven in position, 235 N of grip each, like a servo gripper) close on the middle of
 that edge in world 0 and on a corner in world 1, then lift at 2 cm/s. The clip is world 0, rendered headless.
 
-The plate is a proxy body the pads really touch (MuJoCo contacts with friction, nothing welded) and a
-Kirchhoff plate on a 25 x 25 node grid behind it, in its own frame, that holds the contact patch, bends,
-and feels the bed's magnet through a per-cell pressure that falls off with the gap. Its normal force and
-torque go onto the proxy body, so what the pads feel is read off their contacts, the way a force sensor behind
-them would: this script prints that reading beside the finite elements' own, as ``F`` (the lift force) and
+The plate is a proxy body of the sheet's own 0.26 kg that the pads really touch (MuJoCo contacts with
+friction) and that a weld holds to the pad with the stronger touch once they pinch it, up to what the pinch's
+friction can carry; behind it a Kirchhoff plate on a 25 x 25 node grid, in its own frame, holds the contact patch,
+bends, and feels the bed's magnet through a per-cell pressure that falls off with the gap. Its normal force and
+torque go onto the proxy body, so what the pads feel is read off their contacts and the weld, the way a force sensor
+behind them would: this script prints that reading beside the finite elements' own, as ``F`` (the lift force) and
 ``tau`` (the moment at a sensor 161.6 mm behind the pads) against the 100 N and 5 N m the real sensor can carry.
 
 Every number about the plate and the magnet is a placeholder (``rss.magnetic_plate``'s docstring says
@@ -36,9 +37,6 @@ PAD_HALF = (0.0099, 0.00395, 0.075)
 """A pad's half extents [m]: 19.8 x 7.9 mm on the plate, a 150 mm finger above it."""
 PAD_MASS = 4.0
 """One pad's mass [kg]."""
-PROXY_MASS = 2.6
-"""The plate body's mass [kg], ten times the sheet's. The solver's contact stiffness is that of the lighter body, and a
-0.26 kg sheet gripped by a 4 kg pad turns inside the pinch."""
 OPEN_GAP = 0.003
 """How far each pad starts from the plate's face [m]."""
 PAD_Y = -0.5 * SIDE + PAD_HALF[1]
@@ -47,8 +45,8 @@ PAD_TOP_Z = BED_TOP + THICK + PAD_HALF[2] + OPEN_GAP
 PAD_BOTTOM_Z = BED_TOP - PAD_HALF[2] - OPEN_GAP
 """Where the pads start: each a gap off its face of the plate."""
 GRIP_FORCE = 235.0
-"""Force limit on each pad's closing drive [N]: a 2F-85's strongest grip. The pinch can resist a moment of this times the
-pad's 7.9 mm depth, and at 100 N a plate carried 40 mm up turned in it and blew the contact up in one run of four."""
+"""Force limit on each pad's closing drive [N]: a 2F-85's strongest grip (it grips at 20 to 235 N). The pinch resists a
+moment of this times the pad's 7.9 mm depth about the edge, 1.86 N m; past that the plate turns in the pads."""
 LEVER = 0.1616
 """From the pads to the sensor [m], as in the finite-element reference."""
 LIFT_SPEED = 0.02
@@ -92,11 +90,10 @@ def _drive(
     clock[w] = t + dt
     half_plate = 0.5 * 0.5e-3
     closed = half_plate + half_pad
-    # The gap between the pad centres, closed 0.45 mm past the plate's faces; the pads meet each other 0.5 mm there.
+    # The gap between the pad centres, aimed 10 mm past the plate's faces so the closing drive stalls on the plate at
+    # its force limit: a servo gripper set to a grip force.
     s = wp.min(wp.max(t / close_time, 0.0), 1.0)
-    gap_t = (
-        2.0 * (closed + open_gap * (1.0 - s)) - 0.00045 * s
-    )  # 0.45 mm short of the plate; the pads meet 0.5 mm short
+    gap_t = 2.0 * (closed + open_gap * (1.0 - s)) - 0.01 * s
     lift = wp.max(t - close_time - dwell, 0.0) * lift_speed
     zc_t = plate_z + lift
     omega = 0.5 / dt
@@ -176,8 +173,31 @@ def _pad_wrench(
         wp.atomic_add(total, w, 3 + k, m[k])
 
 
+@wp.kernel
+def _weld_wrench(
+    weld: wp.array2d[float],
+    body_q: wp.array[wp.transform],
+    top: int,
+    bot: int,
+    bpw: int,
+    total: wp.array2d[float],
+):
+    # The weld's share: what it puts on the plate, reversed, at its anchor, about the pair's centre.
+    w = wp.tid()
+    f = -wp.vec3(weld[w, 0], weld[w, 1], weld[w, 2])
+    a = wp.vec3(weld[w, 6], weld[w, 7], weld[w, 8])
+    c = 0.5 * (
+        wp.transform_get_translation(body_q[top + w * bpw]) + wp.transform_get_translation(body_q[bot + w * bpw])
+    )
+    m = wp.cross(a - c, f) - wp.vec3(weld[w, 3], weld[w, 4], weld[w, 5])
+    for k in range(3):
+        total[w, k] = total[w, k] + f[k]
+        total[w, 3 + k] = total[w, 3 + k] + m[k]
+
+
 class PadDrive:
-    """The two pads' drive and the force sensor behind them, as stages of the scene's own schedule."""
+    """The two pads' drive and the force sensor behind them (their contacts with the plate and the weld), as stages of
+    the scene's own schedule."""
 
     def __init__(self, sim, where: np.ndarray, tilt_stiffness: float = 1000.0) -> None:
         import mujoco_warp as mjw
@@ -276,7 +296,10 @@ class PadDrive:
                 self.is_plate, state.body_q, self.top, self.bot, self.bpw, self.total,
             ],
         )  # fmt: skip
-        self.count_launch = True
+        wp.launch(
+            _weld_wrench, dim=self.nw, device=self.device,
+            inputs=[self.plate.weld, state.body_q, self.top, self.bot, self.bpw, self.total],
+        )  # fmt: skip
 
     def read(self, substeps: int) -> np.ndarray:
         """The pads' wrench from the plate over the last control step, ``(worlds, 6)``: force, then moment [N, N m]."""
@@ -287,7 +310,9 @@ class PadDrive:
 
 def build(num_worlds: int = 2):
     """The scene: a bed, the plate on it, two pads at its front edge, one pair a world."""
-    plate = rss.magnetic_plate(name="plate", at=(0.0, 0.0, BED_TOP + 0.5 * THICK), friction=1.0, mass=PROXY_MASS)
+    plate = rss.magnetic_plate(
+        name="plate", at=(0.0, 0.0, BED_TOP + 0.5 * THICK), friction=1.0, fingers=("pad_top", "pad_bottom")
+    )
     bed_half_y = 0.5 * SIDE - 0.5 * OVERHANG
     scene = rss.Scene(cell="void", physics=rss.MUJOCO_500HZ, name="magnetic_plate")
     scene.add(
