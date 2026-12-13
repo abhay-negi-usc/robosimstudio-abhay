@@ -97,8 +97,8 @@ class PlateSpec:
         membrane: Carry the Foppl-von Karman membrane stress. Off is linear Kirchhoff bending.
         membrane_cycles: Times a physics step the stress function is solved, the stress frozen between solves.
             Measured at 30x mass and 2 ms steps: every 0.5 ms (4) is stable for 4 kPa; every 0.25 ms (8) also for 10 kPa.
-        membrane_stride: The Airy stress function lives on every this-many-th node (it is smooth, and its dense
-            inverse costs the fourth power of the grid).
+        membrane_stride: The Airy stress function lives on every this-many-th node (it is smooth, and its solve
+            costs the cube of the grid's side).
         friction: Coulomb coefficient of the attached nodes on the bed.
     """
 
@@ -113,7 +113,7 @@ class PlateSpec:
     density: float = field(
         default=7850.0, metadata=ui(tier=REBUILD, unit="kg/m^3", range=(1.0e3, 1.0e4), group="plate")
     )
-    nodes: int = field(default=33, metadata=ui(tier=REBUILD, range=(9, 40), group="numerics"))
+    nodes: int = field(default=33, metadata=ui(tier=REBUILD, range=(9, 36), group="numerics"))
     mass_scale: float = field(default=30.0, metadata=ui(tier=REBUILD, log=True, range=(1.0, 300.0), group="numerics"))
     damping: float = field(default=12.0, metadata=ui(tier=LIVE, unit="1/s", range=(0.0, 400.0), group="numerics"))
     membrane: bool = field(default=True, metadata=ui(tier=REBUILD, group="numerics"))

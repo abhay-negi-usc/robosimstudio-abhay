@@ -113,8 +113,37 @@ class TestPatch(unittest.TestCase):
 
 
 class TestAiryOperator(unittest.TestCase):
+    @staticmethod
+    def clamped_biharmonic(nodes, h):
+        """The 13-point biharmonic on the interior nodes, ghosts mirrored across the clamped edge, dense."""
+        n, m = nodes, nodes - 2
+        A = np.zeros((m * m, m * m))
+        stencil = [(0, 0, 20.0)]
+        stencil += [(dx, dy, -8.0) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+        stencil += [(dx, dy, 2.0) for dx, dy in ((1, 1), (1, -1), (-1, 1), (-1, -1))]
+        stencil += [(dx, dy, 1.0) for dx, dy in ((2, 0), (-2, 0), (0, 2), (0, -2))]
+        for j in range(1, n - 1):
+            for i in range(1, n - 1):
+                for dx, dy, coef in stencil:
+                    a, b = abs(i + dx), abs(j + dy)
+                    a, b = min(a, 2 * (n - 1) - a), min(b, 2 * (n - 1) - b)
+                    if 1 <= a <= n - 2 and 1 <= b <= n - 2:
+                        A[(j - 1) * m + i - 1, (b - 1) * m + a - 1] += coef
+        return A / h**4
+
+    def test_the_fast_solve_is_the_clamped_biharmonic_solve(self):
+        from robosimstudio_materials.magnetic_plate.fe import airy_solve
+
+        rng = np.random.default_rng(0)
+        for nodes, h in ((9, 0.03), (25, 0.257 / 24)):
+            rhs = rng.normal(size=(nodes, nodes))
+            dense = np.linalg.solve(self.clamped_biharmonic(nodes, h), rhs[1:-1, 1:-1].ravel())
+            phi = airy_solve(rhs, h)
+            self.assertLess(np.abs(phi[1:-1, 1:-1].ravel() - dense).max(), 1e-5 * np.abs(dense).max())
+            self.assertEqual(0.0, float(np.abs(np.concatenate([phi[0], phi[-1], phi[:, 0], phi[:, -1]])).max()))
+
     def test_inverts_the_clamped_biharmonic_on_a_manufactured_solution(self):
-        from robosimstudio_materials.magnetic_plate.fe import biharmonic_inverse, node_coordinates
+        from robosimstudio_materials.magnetic_plate.fe import airy_solve, node_coordinates
 
         side = 1.0
         errs = []
@@ -126,21 +155,10 @@ class TestAiryOperator(unittest.TestCase):
             a, a2, a4 = (x * (1 - x)) ** 2, 2 - 12 * x + 12 * x**2, np.full_like(x, 24.0)
             b, b2, b4 = (y * (1 - y)) ** 2, 2 - 12 * y + 12 * y**2, np.full_like(y, 24.0)
             rhs = a4 * b + 2 * a2 * b2 + a * b4
-            rhs[0, :] = rhs[-1, :] = rhs[:, 0] = rhs[:, -1] = 0.0
-            phi = (biharmonic_inverse(nodes, h).astype(np.float64) @ rhs.ravel()).reshape(nodes, nodes)
+            phi = airy_solve(rhs, h)
             errs.append(np.abs(phi - f).max() / np.abs(f).max())
         self.assertLess(errs[1], 0.05)
         self.assertLess(errs[1], 0.5 * errs[0])
-
-    def test_it_is_symmetric_and_zero_on_the_boundary(self):
-        from robosimstudio_materials.magnetic_plate.fe import biharmonic_inverse
-
-        n = 12
-        a = biharmonic_inverse(n, 0.1)
-        self.assertLess(np.abs(a - a.T).max(), 1e-3 * np.abs(a).max())
-        edge = [j * n + i for j in range(n) for i in range(n) if i in (0, n - 1) or j in (0, n - 1)]
-        self.assertEqual(float(np.abs(a[edge]).max()), 0.0)
-        self.assertEqual(float(np.abs(a[:, edge]).max()), 0.0)
 
 
 class TestSubsteps(unittest.TestCase):

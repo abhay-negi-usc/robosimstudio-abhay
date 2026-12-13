@@ -5,13 +5,14 @@ The plate is a node grid. ``w`` is the deflection along the plate's own normal, 
 proxy body the plate rides on, so a plate that is carried, tilted or flipped stays a small
 deflection. Every world has its own ``w``, ``v``, patch, bed plane and magnet constants.
 
-A physics step is ``membrane_cycles`` cycles of four launches, each advancing a ``substeps`` share of the step:
+A physics step is one launch, one CUDA block a world, that holds ``w`` and ``v`` in shared memory and runs
+``membrane_cycles`` cycles of: the Airy stress function ``phi`` from minus E t times the Gaussian curvature of ``w``,
+the membrane stress ``N`` from ``phi``, then a ``substeps`` share of the step with ``N`` frozen. A world whose plate
+is idle returns at once, so the cost follows the gripped worlds.
 
-1. ``bed_cycle``: the bed plane's slice of the step, interpolated from last step's plane to the requested one.
-2. ``gemm``: the Airy stress function ``phi = A^-1 rhs``, with one dense inverse shared by every world.
-   ``rhs`` is minus E t times the Gaussian curvature of ``w``, written by the last cycle.
-3. ``stress``: the membrane stress ``N`` at the nodes from ``phi``.
-4. ``step``: one block a world holds ``w`` and ``v`` in shared memory and runs the substeps.
+The Airy problem is the clamped biharmonic, which is the square of the Dirichlet Laplacian (diagonal in a sine
+transform) plus a diagonal on the ring of nodes next to the edge: two sine-transform solves and a small dense
+correction on that ring (:func:`airy_factors`), all in the block.
 
 The stress is re-solved every cycle because an explicit step with a stale ``phi`` is unstable once the
 plate is curved: a solve every 1 ms at 30x mass blows up, every 0.25 ms holds to a 10 kPa magnet.
@@ -46,7 +47,8 @@ __all__ = [
     "OUT_TAU_X",
     "OUT_TAU_Y",
     "PlateFE",
-    "biharmonic_inverse",
+    "airy_factors",
+    "airy_solve",
     "node_coordinates",
     "patch_mask",
     "pressure_integral",
@@ -98,41 +100,51 @@ def patch_mask(
 
 
 @functools.cache
-def biharmonic_inverse(nodes: int, h: float) -> np.ndarray:
-    """The inverse of the clamped biharmonic operator on the node grid, ``(nodes^2, nodes^2)`` float32.
+def airy_factors(nodes: int, h: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """What the clamped biharmonic solve on a ``nodes``-a-side grid needs: ``(S, lam, ring, G)``.
 
-    ``phi = 0`` and ``dphi/dn = 0`` on the boundary: the boundary rows and columns of the inverse are
-    zero, the 13-point stencil's ghost nodes mirror the first interior row. Symmetric.
+    ``phi = 0`` and ``dphi/dn = 0`` on the edge; the 13-point stencil's ghost nodes mirror the first interior row.
+    On the ``m = nodes - 2`` interior nodes the operator is ``A = K^2 + B``. ``K`` is the five-point Laplacian with
+    ``phi = 0`` on the edge, which the orthonormal sine transform ``S`` (``m x m``, symmetric) diagonalises:
+    ``K^-2 X = S (lam * (S X S)) S``. ``B`` is diagonal, ``2 / h^4`` on each node next to an edge and ``4 / h^4`` at
+    the corners: the mirrored ghosts. ``ring`` holds those nodes' flat interior indices and ``G = (B^-1 +
+    K^-2[ring, ring])^-1`` is the Woodbury capacitance, so ``A^-1 x = K^-2 (x - U G (K^-2 x)[ring])`` with ``U`` the
+    ring's columns. Float32, ``ring`` int32.
     """
-    n, m = nodes, nodes - 2
-    idx = lambda i, j: (j - 1) * m + (i - 1)  # noqa: E731
-    A = np.zeros((m * m, m * m))
+    m = nodes - 2
+    k = np.arange(1, m + 1)
+    S = np.sqrt(2.0 / (m + 1)) * np.sin(np.pi * np.outer(k, k) / (m + 1))
+    mu = (2.0 - 2.0 * np.cos(np.pi * k / (m + 1))) / h**2
+    lam = 1.0 / (mu[:, None] + mu[None, :]) ** 2
+    edge = (k == 1) | (k == m)
+    b = (2.0 / h**4) * (edge[:, None].astype(float) + edge[None, :].astype(float))
+    ring = np.flatnonzero(b.ravel() > 0.0)
+    unit = np.zeros((len(ring), m * m))
+    unit[np.arange(len(ring)), ring] = 1.0
+    k2 = np.stack([(S @ (lam * (S @ u.reshape(m, m) @ S)) @ S).ravel() for u in unit], axis=1)
+    G = np.linalg.inv(np.diag(1.0 / b.ravel()[ring]) + k2[ring])
+    return S.astype(np.float32), lam.astype(np.float32), ring.astype(np.int32), G.astype(np.float32)
 
-    def put(row, i, j, coef):
-        if i < 0:
-            i = -i
-        if j < 0:
-            j = -j
-        if i > n - 1:
-            i = 2 * (n - 1) - i
-        if j > n - 1:
-            j = 2 * (n - 1) - j
-        if 1 <= i <= n - 2 and 1 <= j <= n - 2:
-            A[row, idx(i, j)] += coef
 
-    stencil = [(0, 0, 20.0)]
-    stencil += [(dx, dy, -8.0) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))]
-    stencil += [(dx, dy, 2.0) for dx, dy in ((1, 1), (1, -1), (-1, 1), (-1, -1))]
-    stencil += [(dx, dy, 1.0) for dx, dy in ((2, 0), (-2, 0), (0, 2), (0, -2))]
-    for j in range(1, n - 1):
-        for i in range(1, n - 1):
-            for dx, dy, coef in stencil:
-                put(idx(i, j), i + dx, j + dy, coef)
-    inv = np.linalg.inv(A / h**4)
-    full = np.zeros((n * n, n * n))
-    ids = np.array([j * n + i for j in range(1, n - 1) for i in range(1, n - 1)])
-    full[np.ix_(ids, ids)] = inv
-    return full.astype(np.float32)
+def airy_solve(rhs: np.ndarray, h: float) -> np.ndarray:
+    """``phi`` on the full ``(nodes, nodes)`` grid from ``rhs`` on it, the way the step kernel solves it, in float64.
+
+    The edge values of ``rhs`` are not used; ``phi`` is zero there.
+    """
+    n = rhs.shape[0]
+    m = n - 2
+    S, lam, ring, G = airy_factors(n, h)
+    S, lam, G = S.astype(np.float64), lam.astype(np.float64), G.astype(np.float64)
+
+    def k2(x: np.ndarray) -> np.ndarray:
+        return S @ (lam * (S @ x @ S)) @ S
+
+    y = k2(np.asarray(rhs, np.float64)[1:-1, 1:-1])
+    u = np.zeros(m * m)
+    u[ring] = G @ y.ravel()[ring]
+    phi = np.zeros((n, n))
+    phi[1:-1, 1:-1] = y - k2(u.reshape(m, m))
+    return phi
 
 
 def pressure_integral(gap: float, slope_x: float, slope_y: float, h: float, pressure: float, decay: float) -> float:
@@ -171,14 +183,15 @@ def stable_substeps(plate: PlateSpec, magnet: MagnetSpec, physics_dt: float, cfl
 # =============================================================================
 # 2. Warp kernels
 # =============================================================================
-# The substeps of one world run in one CUDA block: ``w`` lives in shared memory, ``v`` in the threads'
-# registers, and two ``__syncthreads`` a substep order the curvature pass before the force pass. Warp's
-# tile API cannot hold this plate: it reserves shared memory for every tile expression, 100 KB for 34 nodes
-# a side, and one block an SM. The snippet below is the same scheme as plate_fused's tile kernel written
-# against the shared array directly (about 30 KB at 33 nodes).
+# A physics step of one world runs in one CUDA block: ``w`` lives in shared memory, ``v`` in the threads'
+# registers, and two ``__syncthreads`` a substep order the curvature pass before the force pass. Each cycle first
+# solves the Airy problem in the block, in the same shared arrays the substeps use. Warp's tile API cannot hold
+# this plate: it reserves shared memory for every tile expression, 100 KB for 34 nodes a side, and one block an
+# SM. The snippet below writes against the shared arrays directly (about 22 KB at 25 nodes).
 
-MAX_NODES = 40
-"""The most nodes a side the step kernel's static shared memory holds (seven arrays of ``nodes^2`` floats)."""
+MAX_NODES = 36
+"""The most nodes a side the step kernel's static shared memory holds (seven arrays of ``nodes^2`` floats and the
+sine transform), under the 48 KB a block may declare."""
 
 _STEP_SNIPPET = r"""
 #define MP_N __N__
@@ -187,6 +200,9 @@ _STEP_SNIPPET = r"""
 #define MP_K ((MP_NN + MP_BD - 1) / MP_BD)
 #define MP_S __S__
 #define MP_NC __NC__
+#define MP_M (MP_NC - 2)
+#define MP_MM (MP_M * MP_M)
+#define MP_R (4 * MP_M - 4)
 #define MP_H __H__f
 const int tid = threadIdx.x;
 const int base = wid * MP_NN;
@@ -199,6 +215,7 @@ if (wpar.data[wid * 4 + 3] > 0.5f) {  // this world's plate is idle: nothing to 
     return;
 }
 const float inv = 1.0f / (MP_H * MP_H), invh = 1.0f / MP_H, inv2h = 0.5f / MP_H, hh = 0.5f * MP_H;
+const float inv_hc2 = 1.0f / (MP_H * MP_S * MP_H * MP_S);
 const float halfn = 0.5f * (float)(MP_N - 1);
 auto lnsinhc = [](float x) -> float {
     float a = fabsf(x);
@@ -213,6 +230,10 @@ __shared__ float sw[2][MP_NN];
 __shared__ float smxx[MP_NN], smyy[MP_NN], smxy[MP_NN], sqx[MP_NN], sqy[MP_NN];
 __shared__ float red[8];
 __shared__ unsigned char shd[MP_NN];
+#if __MEMBRANE__
+__shared__ float sS[MP_MM];
+__shared__ float sz[MP_R], ss[MP_R];
+#endif
 // a held node with a free neighbour on one side and a held one on the other is where the plate leaves the clamp:
 // its slope is zero, so the held neighbour's height is replaced by the free one's. +1 mirrors the high side
 // onto the low side, -1 the other way, 0 leaves the stencil alone.
@@ -232,8 +253,9 @@ auto mirror_y = [&](int id, int j) -> int {
 // this node onto its other side, 0 when this node is the held one that was mirrored away
 auto pull = [](int mirror, int side) -> float { return mirror == 0 ? 1.0f : (mirror == side ? 2.0f : 0.0f); };
 float v[MP_K], hold[MP_K], mg[MP_K], cnxx[MP_K], cnyy[MP_K], cnxy[MP_K];
+#pragma unroll
 for (int k = 0; k < MP_K; ++k) {
-    int id = tid + k * MP_BD;
+    const int id = tid + k * MP_BD;
     v[k] = 0.0f; hold[k] = 1.0f; mg[k] = 0.0f; cnxx[k] = 0.0f; cnyy[k] = 0.0f; cnxy[k] = 0.0f;
     if (id < MP_NN) {
         int j = id / MP_N, i = id - j * MP_N;
@@ -243,106 +265,210 @@ for (int k = 0; k < MP_K; ++k) {
         float bx = mpose.data[wid * 4 + 0] + mpose.data[wid * 4 + 2] * x - mpose.data[wid * 4 + 3] * y;
         float by = mpose.data[wid * 4 + 1] + mpose.data[wid * 4 + 3] * x + mpose.data[wid * 4 + 2] * y;
         mg[k] = (bx >= gpar.data[7] && bx <= gpar.data[8] && by >= gpar.data[9] && by <= gpar.data[10]) ? 1.0f : 0.0f;
-#if __MEMBRANE__
-        if (i < MP_N - 1 && j < MP_N - 1) {
-            float fi = ((float)i + 0.5f) / (float)MP_S, fj = ((float)j + 0.5f) / (float)MP_S;
-            int i0 = min((int)fi, MP_NC - 2), j0 = min((int)fj, MP_NC - 2);
-            float tx = fi - (float)i0, ty = fj - (float)j0;
-            const int cb = wid * MP_NC * MP_NC + j0 * MP_NC + i0;
-            auto bil = [&](const float* p) -> float {
-                return (1.0f - ty) * ((1.0f - tx) * p[cb] + tx * p[cb + 1]) + ty * ((1.0f - tx) * p[cb + MP_NC] + tx * p[cb + MP_NC + 1]);
-            };
-            cnxx[k] = bil(nxx_g.data); cnyy[k] = bil(nyy_g.data); cnxy[k] = bil(nxy_g.data);
-        }
-#endif
+        sw[0][id] = w_g.data[base + id];
+        shd[id] = hold[k] > 0.5f ? 1 : 0;
     }
 }
-for (int id = tid; id < MP_NN; id += MP_BD) { sw[0][id] = w_g.data[base + id]; shd[id] = hold_g.data[base + id] > 0.5f ? 1 : 0; }
+#if __MEMBRANE__
+for (int e = tid; e < MP_MM; e += MP_BD) sS[e] = dst_g.data[e];
+// out = S in S, scaled elementwise by scale when it is given; tmp is clobbered
+auto dst2 = [&](const float* in, float* tmp, float* outp, const float* scale) {
+    for (int e = tid; e < MP_MM; e += MP_BD) {
+        const int j = e / MP_M, i = e - j * MP_M;
+        float acc = 0.0f;
+        for (int q = 0; q < MP_M; ++q) acc += sS[j * MP_M + q] * in[q * MP_M + i];
+        tmp[e] = acc;
+    }
+    __syncthreads();
+    for (int e = tid; e < MP_MM; e += MP_BD) {
+        const int j = e / MP_M, i = e - j * MP_M;
+        float acc = 0.0f;
+        for (int q = 0; q < MP_M; ++q) acc += tmp[j * MP_M + q] * sS[q * MP_M + i];
+        outp[e] = scale ? acc * scale[e] : acc;
+    }
+    __syncthreads();
+};
+#endif
 if (tid < 8) red[tid] = 0.0f;
 __syncthreads();
 float acF = 0.0f, acTx = 0.0f, acTy = 0.0f, acM = 0.0f, acB = 0.0f;
-const float b0s = bed0.data[wid * 3 + 0], bxs = bed0.data[wid * 3 + 1], bys = bed0.data[wid * 3 + 2];
-const float db0 = (bed1.data[wid * 3 + 0] - b0s) / (float)nsub, dbx = (bed1.data[wid * 3 + 1] - bxs) / (float)nsub;
-const float dby = (bed1.data[wid * 3 + 2] - bys) / (float)nsub;
+const float nall = (float)(nsub * cycles);
+const float b0s = bed_prev.data[wid * 3 + 0], bxs = bed_prev.data[wid * 3 + 1], bys = bed_prev.data[wid * 3 + 2];
+const float db0 = (bed.data[wid * 3 + 0] - b0s) / nall, dbx = (bed.data[wid * 3 + 1] - bxs) / nall;
+const float dby = (bed.data[wid * 3 + 2] - bys) / nall;
 int cur = 0;
-for (int s = 0; s < nsub; ++s) {
-    const float* w = sw[cur];
-    float* wn = sw[1 - cur];
-    // pass A: the bending moments and the membrane's cell loads from w
-    for (int id = tid, k = 0; id < MP_NN; id += MP_BD, ++k) {
-        int j = id / MP_N, i = id - j * MP_N;
-        float w0 = w[id];
-        bool ix = i > 0 && i < MP_N - 1, jy = j > 0 && j < MP_N - 1;
-        const int mx = mirror_x(id, i), my = mirror_y(id, j);
-        float kxx = ix ? (mx > 0 ? 2.0f * (w[id + 1] - w0) : mx < 0 ? 2.0f * (w[id - 1] - w0) : (w[id - 1] - 2.0f * w0 + w[id + 1])) * inv : 0.0f;
-        float kyy = jy ? (my > 0 ? 2.0f * (w[id + MP_N] - w0) : my < 0 ? 2.0f * (w[id - MP_N] - w0) : (w[id - MP_N] - 2.0f * w0 + w[id + MP_N])) * inv : 0.0f;
-        const float fw = ((mx != 0) ? 0.5f : 1.0f) * ((my != 0) ? 0.5f : 1.0f);
-        // a free edge's node carries half a cell, and there the free edge's own moment-free condition gives
-        // the curvature across it, -nu times the one along it: D (1 - nu^2) / 2 along the edge
-        const bool ex = ix && !jy, ey = jy && !ix;
-        smxx[id] = fw * (ex ? 0.5f * D * (1.0f - nu * nu) * kxx : D * (kxx + (ix && jy ? nu * kyy : 0.0f)));
-        smyy[id] = fw * (ey ? 0.5f * D * (1.0f - nu * nu) * kyy : D * (kyy + (ix && jy ? nu * kxx : 0.0f)));
-        if (i < MP_N - 1 && j < MP_N - 1) {
-            float w10 = w[id + 1], w01 = w[id + MP_N], w11 = w[id + MP_N + 1];
-            smxy[id] = 2.0f * D * (1.0f - nu) * inv * (w0 - w10 - w01 + w11);
+for (int cyc = 0; cyc < cycles; ++cyc) {
 #if __MEMBRANE__
-            float wxc = (w10 + w11 - w0 - w01) * inv2h, wyc = (w01 + w11 - w0 - w10) * inv2h;
-            sqx[id] = (cnxx[k] * wxc + cnxy[k] * wyc) * hh;
-            sqy[id] = (cnyy[k] * wyc + cnxy[k] * wxc) * hh;
-#endif
+    {
+        const float* wf = sw[cur];
+        // the compatibility source -E t (w_xx w_yy - w_xy^2) at the nodes
+        for (int id = tid; id < MP_NN; id += MP_BD) {
+            int j = id / MP_N, i = id - j * MP_N;
+            float r = 0.0f;
+            if (i > 0 && i < MP_N - 1 && j > 0 && j < MP_N - 1) {
+                float kxx = (wf[id - 1] - 2.0f * wf[id] + wf[id + 1]) * inv, kyy = (wf[id - MP_N] - 2.0f * wf[id] + wf[id + MP_N]) * inv;
+                float kxy = (wf[id + MP_N + 1] - wf[id + MP_N - 1] - wf[id - MP_N + 1] + wf[id - MP_N - 1]) * 0.25f * inv;
+                r = Et * (kxy * kxy - kxx * kyy);
+            }
+            smxx[id] = r;
         }
+        __syncthreads();
+        // restricted to the Airy grid's interior
+        for (int e = tid; e < MP_MM; e += MP_BD) {
+            const int jc = e / MP_M + 1, ic = e - (jc - 1) * MP_M + 1;
+            float acc = 0.0f;
+            for (int dj = -MP_S + 1; dj < MP_S; ++dj) {
+                int j = jc * MP_S + dj;
+                if (j < 0 || j >= MP_N) continue;
+                for (int di = -MP_S + 1; di < MP_S; ++di) {
+                    int i = ic * MP_S + di;
+                    if (i < 0 || i >= MP_N) continue;
+                    acc += (float)(MP_S - abs(dj)) * (float)(MP_S - abs(di)) * smxx[j * MP_N + i];
+                }
+            }
+            smyy[e] = acc / (float)(MP_S * MP_S * MP_S * MP_S);
+        }
+        __syncthreads();
+        // phi = K^-2 (x - U G (K^-2 x)[ring]): two sine-transform solves and the ring's correction
+        dst2(smyy, smxy, sqx, lam_g.data);
+        dst2(sqx, smxy, smyy, nullptr);
+        for (int r = tid; r < MP_R; r += MP_BD) sz[r] = smyy[ring_g.data[r]];
+        for (int e = tid; e < MP_MM; e += MP_BD) sqx[e] = 0.0f;
+        __syncthreads();
+        for (int r = tid; r < MP_R; r += MP_BD) {
+            float acc = 0.0f;
+            for (int q = 0; q < MP_R; ++q) acc += cap_g.data[r * MP_R + q] * sz[q];
+            sqx[ring_g.data[r]] = acc;
+        }
+        __syncthreads();
+        dst2(sqx, smxy, smxx, lam_g.data);
+        dst2(smxx, smxy, sqx, nullptr);
+        for (int e = tid; e < MP_MM; e += MP_BD) smyy[e] -= sqx[e];
+        __syncthreads();
+        // the membrane stress at the Airy nodes from phi, zero on the edge, ghosts mirrored across it
+        auto P = [&](int j, int i) -> float {
+            return (j <= 0 || j >= MP_NC - 1 || i <= 0 || i >= MP_NC - 1) ? 0.0f : smyy[(j - 1) * MP_M + (i - 1)];
+        };
+        for (int c = tid; c < MP_NC * MP_NC; c += MP_BD) {
+            const int j = c / MP_NC, i = c - j * MP_NC;
+            const int jm = abs(j - 1), jp = min(j + 1, 2 * (MP_NC - 1) - (j + 1));
+            const int im = abs(i - 1), ip = min(i + 1, 2 * (MP_NC - 1) - (i + 1));
+            const float p0 = P(j, i);
+            smxx[c] = (P(jp, i) - 2.0f * p0 + P(jm, i)) * inv_hc2;
+            smxy[c] = (P(j, ip) - 2.0f * p0 + P(j, im)) * inv_hc2;
+            sqx[c] = -(P(jp, ip) - P(jp, im) - P(jm, ip) + P(jm, im)) * 0.25f * inv_hc2;
+        }
+        __syncthreads();
+        // and at the centres of the cells this thread owns
+#pragma unroll
+        for (int k = 0; k < MP_K; ++k) {
+            const int id = tid + k * MP_BD;
+            if (id < MP_NN) {
+                int j = id / MP_N, i = id - j * MP_N;
+                if (i < MP_N - 1 && j < MP_N - 1) {
+                    float fi = ((float)i + 0.5f) / (float)MP_S, fj = ((float)j + 0.5f) / (float)MP_S;
+                    int i0 = min((int)fi, MP_NC - 2), j0 = min((int)fj, MP_NC - 2);
+                    float tx = fi - (float)i0, ty = fj - (float)j0;
+                    const int cb = j0 * MP_NC + i0;
+                    auto bil = [&](const float* p) -> float {
+                        return (1.0f - ty) * ((1.0f - tx) * p[cb] + tx * p[cb + 1]) + ty * ((1.0f - tx) * p[cb + MP_NC] + tx * p[cb + MP_NC + 1]);
+                    };
+                    cnxx[k] = bil(smxx); cnyy[k] = bil(smxy); cnxy[k] = bil(sqx);
+                }
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
-    // pass B: node forces, the hold's reaction, the update and the bed
-    const float b0 = b0s + db0 * (float)s, bx = bxs + dbx * (float)s, by = bys + dby * (float)s;
-    const float b0n = b0 + db0, bxn = bx + dbx, byn = by + dby;
-    for (int id = tid, k = 0; id < MP_NN; id += MP_BD, ++k) {
-        int j = id / MP_N, i = id - j * MP_N;
-        float x = ((float)i - halfn) * MP_H, y = ((float)j - halfn) * MP_H;
-        float A = area_of(i, j);
-        float w0 = w[id];
-        float F = 2.0f * smxx[id] + 2.0f * smyy[id];
-        if (i > 0) F -= smxx[id - 1] * pull(mirror_x(id - 1, i - 1), 1);
-        if (i < MP_N - 1) F -= smxx[id + 1] * pull(mirror_x(id + 1, i + 1), -1);
-        if (j > 0) F -= smyy[id - MP_N] * pull(mirror_y(id - MP_N, j - 1), 1);
-        if (j < MP_N - 1) F -= smyy[id + MP_N] * pull(mirror_y(id + MP_N, j + 1), -1);
-        if (i < MP_N - 1 && j < MP_N - 1) F -= smxy[id];
-        if (i > 0 && j < MP_N - 1) F += smxy[id - 1];
-        if (i < MP_N - 1 && j > 0) F += smxy[id - MP_N];
-        if (i > 0 && j > 0) F -= smxy[id - MP_N - 1];
-        // the mirrored stencils drop the bending forces' torque balance by exactly the clamp's reaction moment
-        acTx -= F * y; acTy += F * x;
-#if __MEMBRANE__
-        if (i < MP_N - 1 && j < MP_N - 1) F += sqx[id] + sqy[id];
-        if (i > 0 && j < MP_N - 1) F += sqy[id - 1] - sqx[id - 1];
-        if (i < MP_N - 1 && j > 0) F += sqx[id - MP_N] - sqy[id - MP_N];
-        if (i > 0 && j > 0) F -= sqx[id - MP_N - 1] + sqy[id - MP_N - 1];
 #endif
-        float g = w0 - (b0 + bx * x + by * y);
-        float sx = (i > 0 && i < MP_N - 1) ? (w[id + 1] - w[id - 1]) * inv2h : (i == 0 ? (w[id + 1] - w0) * invh : (w0 - w[id - 1]) * invh);
-        float sy = (j > 0 && j < MP_N - 1) ? (w[id + MP_N] - w[id - MP_N]) * inv2h : (j == 0 ? (w[id + MP_N] - w0) * invh : (w0 - w[id - MP_N]) * invh);
-        float e = -fmaxf(g, 0.0f) / ell + lnsinhc((sx - bx) * MP_H / (2.0f * ell)) + lnsinhc((sy - by) * MP_H / (2.0f * ell));
-        float fm = (g > reach) ? 0.0f : -A * mg[k] * peff * expf(fminf(e, 0.0f));
-        F += fm - A * rt * gn;
-        float hd = hold[k];
-        if (hd > 0.5f) { acF += F; acTx += F * y; acTy -= F * x; }
-        else if (g <= 0.02f * ell) acB += fmaxf(-F, 0.0f);
-        acM -= fm;
-        float vn = (v[k] + dt * F / (msc * rt * A)) / (1.0f + zeta * dt) * (1.0f - hd);
-        float wr = w0 + dt * vn;
-        float bn = b0n + bxn * x + byn * y;
-        float wnew = hd > 0.5f ? 0.0f : fmaxf(wr, bn);
-        if (hd < 0.5f && wr <= bn) vn = fmaxf(vn, (db0 + dbx * x + dby * y) / dt);
-        v[k] = hd > 0.5f ? 0.0f : vn;
-        wn[id] = wnew;
+    for (int s = 0; s < nsub; ++s) {
+        const float* w = sw[cur];
+        float* wn = sw[1 - cur];
+        // pass A: the bending moments and the membrane's cell loads from w
+#pragma unroll
+        for (int k = 0; k < MP_K; ++k) {
+            const int id = tid + k * MP_BD;
+            if (id >= MP_NN) continue;
+            int j = id / MP_N, i = id - j * MP_N;
+            float w0 = w[id];
+            bool ix = i > 0 && i < MP_N - 1, jy = j > 0 && j < MP_N - 1;
+            const int mx = mirror_x(id, i), my = mirror_y(id, j);
+            float kxx = ix ? (mx > 0 ? 2.0f * (w[id + 1] - w0) : mx < 0 ? 2.0f * (w[id - 1] - w0) : (w[id - 1] - 2.0f * w0 + w[id + 1])) * inv : 0.0f;
+            float kyy = jy ? (my > 0 ? 2.0f * (w[id + MP_N] - w0) : my < 0 ? 2.0f * (w[id - MP_N] - w0) : (w[id - MP_N] - 2.0f * w0 + w[id + MP_N])) * inv : 0.0f;
+            const float fw = ((mx != 0) ? 0.5f : 1.0f) * ((my != 0) ? 0.5f : 1.0f);
+            // a free edge's node carries half a cell, and there the free edge's own moment-free condition gives
+            // the curvature across it, -nu times the one along it: D (1 - nu^2) / 2 along the edge
+            const bool ex = ix && !jy, ey = jy && !ix;
+            smxx[id] = fw * (ex ? 0.5f * D * (1.0f - nu * nu) * kxx : D * (kxx + (ix && jy ? nu * kyy : 0.0f)));
+            smyy[id] = fw * (ey ? 0.5f * D * (1.0f - nu * nu) * kyy : D * (kyy + (ix && jy ? nu * kxx : 0.0f)));
+            if (i < MP_N - 1 && j < MP_N - 1) {
+                float w10 = w[id + 1], w01 = w[id + MP_N], w11 = w[id + MP_N + 1];
+                smxy[id] = 2.0f * D * (1.0f - nu) * inv * (w0 - w10 - w01 + w11);
+#if __MEMBRANE__
+                float wxc = (w10 + w11 - w0 - w01) * inv2h, wyc = (w01 + w11 - w0 - w10) * inv2h;
+                sqx[id] = (cnxx[k] * wxc + cnxy[k] * wyc) * hh;
+                sqy[id] = (cnyy[k] * wyc + cnxy[k] * wxc) * hh;
+#endif
+            }
+        }
+        __syncthreads();
+        // pass B: node forces, the hold's reaction, the update and the bed
+        const float sg = (float)(cyc * nsub + s);
+        const float b0 = b0s + db0 * sg, bx = bxs + dbx * sg, by = bys + dby * sg;
+        const float b0n = b0 + db0, bxn = bx + dbx, byn = by + dby;
+#pragma unroll
+        for (int k = 0; k < MP_K; ++k) {
+            const int id = tid + k * MP_BD;
+            if (id >= MP_NN) continue;
+            int j = id / MP_N, i = id - j * MP_N;
+            float x = ((float)i - halfn) * MP_H, y = ((float)j - halfn) * MP_H;
+            float A = area_of(i, j);
+            float w0 = w[id];
+            float F = 2.0f * smxx[id] + 2.0f * smyy[id];
+            if (i > 0) F -= smxx[id - 1] * pull(mirror_x(id - 1, i - 1), 1);
+            if (i < MP_N - 1) F -= smxx[id + 1] * pull(mirror_x(id + 1, i + 1), -1);
+            if (j > 0) F -= smyy[id - MP_N] * pull(mirror_y(id - MP_N, j - 1), 1);
+            if (j < MP_N - 1) F -= smyy[id + MP_N] * pull(mirror_y(id + MP_N, j + 1), -1);
+            if (i < MP_N - 1 && j < MP_N - 1) F -= smxy[id];
+            if (i > 0 && j < MP_N - 1) F += smxy[id - 1];
+            if (i < MP_N - 1 && j > 0) F += smxy[id - MP_N];
+            if (i > 0 && j > 0) F -= smxy[id - MP_N - 1];
+            // the mirrored stencils drop the bending forces' torque balance by exactly the clamp's reaction moment
+            acTx -= F * y; acTy += F * x;
+#if __MEMBRANE__
+            if (i < MP_N - 1 && j < MP_N - 1) F += sqx[id] + sqy[id];
+            if (i > 0 && j < MP_N - 1) F += sqy[id - 1] - sqx[id - 1];
+            if (i < MP_N - 1 && j > 0) F += sqx[id - MP_N] - sqy[id - MP_N];
+            if (i > 0 && j > 0) F -= sqx[id - MP_N - 1] + sqy[id - MP_N - 1];
+#endif
+            float g = w0 - (b0 + bx * x + by * y);
+            float sx = (i > 0 && i < MP_N - 1) ? (w[id + 1] - w[id - 1]) * inv2h : (i == 0 ? (w[id + 1] - w0) * invh : (w0 - w[id - 1]) * invh);
+            float sy = (j > 0 && j < MP_N - 1) ? (w[id + MP_N] - w[id - MP_N]) * inv2h : (j == 0 ? (w[id + MP_N] - w0) * invh : (w0 - w[id - MP_N]) * invh);
+            float e = -fmaxf(g, 0.0f) / ell + lnsinhc((sx - bx) * MP_H / (2.0f * ell)) + lnsinhc((sy - by) * MP_H / (2.0f * ell));
+            float fm = (g > reach) ? 0.0f : -A * mg[k] * peff * expf(fminf(e, 0.0f));
+            F += fm - A * rt * gn;
+            float hd = hold[k];
+            if (hd > 0.5f) { acF += F; acTx += F * y; acTy -= F * x; }
+            else if (g <= 0.02f * ell) acB += fmaxf(-F, 0.0f);
+            acM -= fm;
+            float vn = (v[k] + dt * F / (msc * rt * A)) / (1.0f + zeta * dt) * (1.0f - hd);
+            float wr = w0 + dt * vn;
+            float bn = b0n + bxn * x + byn * y;
+            float wnew = hd > 0.5f ? 0.0f : fmaxf(wr, bn);
+            if (hd < 0.5f && wr <= bn) vn = fmaxf(vn, (db0 + dbx * x + dby * y) / dt);
+            v[k] = hd > 0.5f ? 0.0f : vn;
+            wn[id] = wnew;
+        }
+        __syncthreads();
+        cur = 1 - cur;
     }
-    __syncthreads();
-    cur = 1 - cur;
 }
 const float* wf = sw[cur];
-const float b0e = bed1.data[wid * 3 + 0], bxe = bed1.data[wid * 3 + 1], bye = bed1.data[wid * 3 + 2];
+const float b0e = bed.data[wid * 3 + 0], bxe = bed.data[wid * 3 + 1], bye = bed.data[wid * 3 + 2];
 float att = 0.0f;
-for (int id = tid, k = 0; id < MP_NN; id += MP_BD, ++k) {
+#pragma unroll
+for (int k = 0; k < MP_K; ++k) {
+    const int id = tid + k * MP_BD;
+    if (id >= MP_NN) continue;
     int j = id / MP_N, i = id - j * MP_N;
     float x = ((float)i - halfn) * MP_H, y = ((float)j - halfn) * MP_H;
     w_g.data[base + id] = wf[id];
@@ -351,49 +477,21 @@ for (int id = tid, k = 0; id < MP_NN; id += MP_BD, ++k) {
 }
 atomicAdd(&red[0], acF); atomicAdd(&red[1], acTx); atomicAdd(&red[2], acTy);
 atomicAdd(&red[3], att); atomicAdd(&red[4], acM); atomicAdd(&red[5], acB);
-// the compatibility source for the next step, -E t (w_xx w_yy - w_xy^2), restricted to the Airy grid
-for (int id = tid; id < MP_NN; id += MP_BD) {
-    int j = id / MP_N, i = id - j * MP_N;
-    float r = 0.0f;
-    if (i > 0 && i < MP_N - 1 && j > 0 && j < MP_N - 1) {
-        float kxx = (wf[id - 1] - 2.0f * wf[id] + wf[id + 1]) * inv, kyy = (wf[id - MP_N] - 2.0f * wf[id] + wf[id + MP_N]) * inv;
-        float kxy = (wf[id + MP_N + 1] - wf[id + MP_N - 1] - wf[id - MP_N + 1] + wf[id - MP_N - 1]) * 0.25f * inv;
-        r = Et * (kxy * kxy - kxx * kyy);
-    }
-    smxx[id] = r;
-}
-__syncthreads();
-#if __MEMBRANE__
-for (int c = tid; c < MP_NC * MP_NC; c += MP_BD) {
-    int jc = c / MP_NC, ic = c - jc * MP_NC;
-    float acc = 0.0f;
-    for (int dj = -MP_S + 1; dj < MP_S; ++dj) {
-        int j = jc * MP_S + dj;
-        if (j < 0 || j >= MP_N) continue;
-        for (int di = -MP_S + 1; di < MP_S; ++di) {
-            int i = ic * MP_S + di;
-            if (i < 0 || i >= MP_N) continue;
-            acc += (float)(MP_S - abs(dj)) * (float)(MP_S - abs(di)) * smxx[j * MP_N + i];
-        }
-    }
-    rhs_g.data[wid * MP_NC * MP_NC + c] = acc / (float)(MP_S * MP_S * MP_S * MP_S);
-}
-#endif
 __syncthreads();
 if (tid == 0) {
-    const float wgt = 1.0f / ((float)nsub * (float)cycles), keep = cyc == 0 ? 0.0f : 1.0f;
-    out.data[wid * 8 + 0] = keep * out.data[wid * 8 + 0] + red[0] * wgt;
-    out.data[wid * 8 + 1] = keep * out.data[wid * 8 + 1] + red[1] * wgt;
-    out.data[wid * 8 + 2] = keep * out.data[wid * 8 + 2] + red[2] * wgt;
+    const float wgt = 1.0f / nall;
+    out.data[wid * 8 + 0] = red[0] * wgt;
+    out.data[wid * 8 + 1] = red[1] * wgt;
+    out.data[wid * 8 + 2] = red[2] * wgt;
     out.data[wid * 8 + 3] = red[3];
-    out.data[wid * 8 + 4] = keep * out.data[wid * 8 + 4] + red[4] * wgt;
-    out.data[wid * 8 + 5] = keep * out.data[wid * 8 + 5] + red[5] * wgt;
+    out.data[wid * 8 + 4] = red[4] * wgt;
+    out.data[wid * 8 + 5] = red[5] * wgt;
 }
 """
 
 
 def make_step_kernel(n: int, h: float, block: int, membrane: bool, stride: int):
-    """The fused step, one block a world: ``n`` nodes a side, ``block`` threads, the Airy grid at ``stride``."""
+    """The whole physics step, one block a world: ``n`` nodes a side, ``block`` threads, the Airy grid at ``stride``."""
     if n > MAX_NODES:
         raise ValueError(f"the step kernel holds at most {MAX_NODES} nodes a side, got {n}")
     snippet = (
@@ -409,19 +507,18 @@ def make_step_kernel(n: int, h: float, block: int, membrane: bool, stride: int):
     def step_block(
         w_g: wp.array[float],
         v_g: wp.array[float],
-        nxx_g: wp.array[float],
-        nyy_g: wp.array[float],
-        nxy_g: wp.array[float],
         hold_g: wp.array[float],
         mpose: wp.array[float],
         wpar: wp.array[float],
-        bed0: wp.array[float],
-        bed1: wp.array[float],
+        bed_prev: wp.array[float],
+        bed: wp.array[float],
         gpar: wp.array[float],
-        rhs_g: wp.array[float],
+        dst_g: wp.array[float],
+        lam_g: wp.array[float],
+        ring_g: wp.array[int],
+        cap_g: wp.array[float],
         out: wp.array[float],
         wid: int,
-        cyc: int,
         cycles: int,
     ): ...
 
@@ -429,46 +526,23 @@ def make_step_kernel(n: int, h: float, block: int, membrane: bool, stride: int):
     def step(
         w_g: wp.array[float],
         v_g: wp.array[float],
-        nxx_g: wp.array[float],
-        nyy_g: wp.array[float],
-        nxy_g: wp.array[float],
         hold_g: wp.array[float],
         mpose: wp.array[float],
         wpar: wp.array[float],
-        bed0: wp.array[float],
-        bed1: wp.array[float],
+        bed_prev: wp.array[float],
+        bed: wp.array[float],
         gpar: wp.array[float],
-        rhs_g: wp.array[float],
+        dst_g: wp.array[float],
+        lam_g: wp.array[float],
+        ring_g: wp.array[int],
+        cap_g: wp.array[float],
         out: wp.array[float],
-        cyc: int,
         cycles: int,
     ):
         wid = wp.tid()
-        step_block(w_g, v_g, nxx_g, nyy_g, nxy_g, hold_g, mpose, wpar, bed0, bed1, gpar, rhs_g, out, wid, cyc, cycles)
+        step_block(w_g, v_g, hold_g, mpose, wpar, bed_prev, bed, gpar, dst_g, lam_g, ring_g, cap_g, out, wid, cycles)
 
     return step
-
-
-@wp.kernel
-def stress_kernel(
-    phi: wp.array3d[float],
-    nxx: wp.array3d[float],
-    nyy: wp.array3d[float],
-    nxy: wp.array3d[float],
-    inv_h2: float,
-):
-    # one thread per Airy node: the membrane stress from the second derivatives of phi, with ghost nodes
-    # mirrored across the clamped edge (phi = dphi/dn = 0 there)
-    wid, j, i = wp.tid()
-    n = phi.shape[1]
-    jm = wp.abs(j - 1)
-    jp = wp.min(j + 1, 2 * (n - 1) - (j + 1))
-    im = wp.abs(i - 1)
-    ip = wp.min(i + 1, 2 * (n - 1) - (i + 1))
-    p0 = phi[wid, j, i]
-    nxx[wid, j, i] = (phi[wid, jp, i] - 2.0 * p0 + phi[wid, jm, i]) * inv_h2
-    nyy[wid, j, i] = (phi[wid, j, ip] - 2.0 * p0 + phi[wid, j, im]) * inv_h2
-    nxy[wid, j, i] = -(phi[wid, jp, ip] - phi[wid, jp, im] - phi[wid, jm, ip] + phi[wid, jm, im]) * 0.25 * inv_h2
 
 
 @wp.kernel
@@ -477,7 +551,6 @@ def reset_kernel(
     w: wp.array3d[float],
     v: wp.array3d[float],
     hold: wp.array3d[float],
-    rhs: wp.array3d[float],
     bed: wp.array2d[float],
     bed_prev: wp.array2d[float],
 ):
@@ -486,44 +559,9 @@ def reset_kernel(
         w[wid, j, i] = 0.0
         v[wid, j, i] = 0.0
         hold[wid, j, i] = 0.0
-        if j < rhs.shape[1] and i < rhs.shape[2]:
-            rhs[wid, j, i] = 0.0
         if j == 0 and i < 3:
             bed[wid, i] = 0.0
             bed_prev[wid, i] = 0.0
-
-
-@wp.kernel
-def bed_cycle_kernel(
-    bed_prev: wp.array2d[float],
-    bed: wp.array2d[float],
-    bed0: wp.array2d[float],
-    bed1: wp.array2d[float],
-    cyc: int,
-    cycles: int,
-):
-    # one thread per (world, coefficient): the bed plane's segment for this cycle of the step
-    wid, k = wp.tid()
-    a = bed_prev[wid, k]
-    b = bed[wid, k]
-    bed0[wid, k] = a + (b - a) * float(cyc) / float(cycles)
-    bed1[wid, k] = a + (b - a) * float(cyc + 1) / float(cycles)
-
-
-def make_gemm_kernel(rows_tile: int, cols_tile: int, k_tile: int, kdim: int):
-    nk = (kdim + k_tile - 1) // k_tile
-
-    @wp.kernel(module="unique")
-    def gemm(x: wp.array2d[float], a: wp.array2d[float], y: wp.array2d[float]):
-        i, j = wp.tid()
-        acc = wp.tile_zeros(shape=(rows_tile, cols_tile), dtype=float)
-        for k in range(nk):
-            xt = wp.tile_load(x, shape=(rows_tile, k_tile), offset=(i * rows_tile, k * k_tile))
-            at = wp.tile_load(a, shape=(k_tile, cols_tile), offset=(k * k_tile, j * cols_tile))
-            wp.tile_matmul(xt, at, acc)
-        wp.tile_store(y, acc, offset=(i * rows_tile, j * cols_tile))
-
-    return gemm
 
 
 # =============================================================================
@@ -533,7 +571,7 @@ def make_gemm_kernel(rows_tile: int, cols_tile: int, k_tile: int, kdim: int):
 
 @dataclass
 class PlateFE:
-    """``nworld`` plates, their state and the launches that step them.
+    """``nworld`` plates, their state and the launch that steps them.
 
     Per-world inputs, written by the caller before :meth:`step`: ``hold`` (the patch nodes), ``bed`` (the bed
     plane ``(b0, bx, by)`` in the plate's frame at the end of the step; the plane at the start is what the last
@@ -547,7 +585,7 @@ class PlateFE:
     nworld: int
     physics_dt: float = 2.0e-3
     substeps: int = 0
-    block_dim: int = 256
+    block_dim: int = 128
     device: object = None
 
     def __post_init__(self) -> None:
@@ -558,45 +596,41 @@ class PlateFE:
         if (n - 1) % stride:
             raise ValueError(f"membrane_stride {stride} must divide nodes - 1 = {n - 1}")
         self.nc = (n - 1) // stride + 1
+        if p.membrane and self.nc < 5:
+            raise ValueError(f"the Airy grid needs at least 5 nodes a side, got {self.nc}")
         self.cycles = p.membrane_cycles if p.membrane else 1
         self.substeps = self.substeps or math.ceil(stable_substeps(p, self.magnet, self.physics_dt) / self.cycles)
-        dev, nw, nc = self.device, self.nworld, self.nc
+        dev, nw = self.device, self.nworld
         z3 = lambda m: wp.zeros((nw, m, m), dtype=float, device=dev)  # noqa: E731
         self.w, self.v, self.hold = z3(n), z3(n), z3(n)
-        self.rhs, self.phi, self.nxx, self.nyy, self.nxy = z3(nc), z3(nc), z3(nc), z3(nc), z3(nc)
-        z2 = lambda: wp.zeros((nw, 3), dtype=float, device=dev)  # noqa: E731
-        self.bed, self.bed_prev, self.bed0, self.bed1 = z2(), z2(), z2(), z2()
+        self.bed, self.bed_prev = wp.zeros((nw, 3), dtype=float, device=dev), wp.zeros((nw, 3), dtype=float, device=dev)
         self.wpar = wp.zeros((nw, 4), dtype=float, device=dev)
         self.mpose = wp.array(np.tile([0.0, 0.0, 1.0, 0.0], (nw, 1)).astype(np.float32), dtype=float, device=dev)
         self.out = wp.zeros((nw, N_OUT), dtype=float, device=dev)
         self.gpar = wp.zeros(16, dtype=float, device=dev)
         self.flags = wp.zeros(nw, dtype=int, device=dev)
         self.write_parameters()
-        self._flat = [
-            a.flatten()
-            for a in (
-                self.w,
-                self.v,
-                self.nxx,
-                self.nyy,
-                self.nxy,
-                self.hold,
-                self.mpose,
-                self.wpar,
-                self.bed0,
-                self.bed1,
-                self.gpar,
-                self.rhs,
-                self.out,
-            )
+        S, lam, ring, cap = (
+            airy_factors(self.nc, self.h * stride)
+            if p.membrane
+            else (np.zeros(1, np.float32), np.zeros(1, np.float32), np.zeros(1, np.int32), np.zeros(1, np.float32))
+        )
+        self.airy = [
+            wp.array(S.ravel(), dtype=float, device=dev),
+            wp.array(lam.ravel(), dtype=float, device=dev),
+            wp.array(ring, dtype=int, device=dev),
+            wp.array(cap.ravel(), dtype=float, device=dev),
+        ]
+        self._inputs = [
+            *(
+                a.flatten()
+                for a in (self.w, self.v, self.hold, self.mpose, self.wpar, self.bed_prev, self.bed, self.gpar)
+            ),
+            *self.airy,
+            self.out.flatten(),
+            self.cycles,
         ]
         self._step = make_step_kernel(n, self.h, self.block_dim, p.membrane, stride)
-        if p.membrane:
-            hc = self.h * stride
-            self.ainv = wp.array(biharmonic_inverse(nc, hc), dtype=float, device=dev)
-            self._gemm = make_gemm_kernel(16, 32, 32, nc * nc)
-            self._tiles = ((nw + 15) // 16, (nc * nc + 31) // 32)
-            self._inv_hc2 = 1.0 / hc**2
 
     def write_parameters(self) -> None:
         """Push the specs' live fields into the arrays the kernels re-read each launch."""
@@ -633,10 +667,9 @@ class PlateFE:
         wp.launch(
             reset_kernel,
             dim=(self.nworld, n, n),
-            inputs=[self.flags, self.w, self.v, self.hold, self.rhs, self.bed, self.bed_prev],
+            inputs=[self.flags, self.w, self.v, self.hold, self.bed, self.bed_prev],
             device=self.device,
         )
-        self.phi.zero_()
         self.draw_magnet(f.astype(bool), rng)
 
     def draw_magnet(self, worlds: np.ndarray, rng: np.random.Generator | None = None) -> None:
@@ -653,34 +686,12 @@ class PlateFE:
         wp.copy(self.wpar, wp.array(wpar, dtype=float, device=self.device))
 
     def step(self) -> None:
-        """One physics step: ``cycles`` times the stress function, the stress, then the substeps of every world.
+        """One physics step of every world that is not idle, in one launch; ``bed`` is where the bed plane ends it.
 
         The stress is frozen over a cycle, so a cycle must be shorter than the membrane's own stiffness allows
-        (see :attr:`PlateSpec.membrane_cycles`). ``bed`` is where the bed plane ends the step.
+        (see :attr:`PlateSpec.membrane_cycles`).
         """
-        nw, nc = self.nworld, self.nc
-        for c in range(self.cycles):
-            wp.launch(
-                bed_cycle_kernel,
-                dim=(nw, 3),
-                inputs=[self.bed_prev, self.bed, self.bed0, self.bed1, c, self.cycles],
-                device=self.device,
-            )
-            if self.plate.membrane:
-                wp.launch_tiled(
-                    self._gemm,
-                    dim=list(self._tiles),
-                    inputs=[self.rhs.reshape((nw, nc * nc)), self.ainv, self.phi.reshape((nw, nc * nc))],
-                    block_dim=64,
-                    device=self.device,
-                )
-                wp.launch(
-                    stress_kernel,
-                    dim=(nw, nc, nc),
-                    inputs=[self.phi, self.nxx, self.nyy, self.nxy, self._inv_hc2],
-                    device=self.device,
-                )
-            wp.launch_tiled(
-                self._step, dim=[nw], inputs=[*self._flat, c, self.cycles], block_dim=self.block_dim, device=self.device
-            )
+        wp.launch_tiled(
+            self._step, dim=[self.nworld], inputs=self._inputs, block_dim=self.block_dim, device=self.device
+        )
         wp.copy(self.bed_prev, self.bed)

@@ -402,7 +402,7 @@ class EntityMagneticPlate(EntityRigid):
         n = spec.plate.nodes
         wp.launch(
             FE.reset_kernel, dim=(nw, n, n), device=dev,
-            inputs=[self._fresh, fe.w, fe.v, fe.hold, fe.rhs, fe.bed, fe.bed_prev],
+            inputs=[self._fresh, fe.w, fe.v, fe.hold, fe.bed, fe.bed_prev],
         )  # fmt: skip
         wp.launch(_patch, dim=(nw, n, n), inputs=[self._fresh, self._patch, fe.hold, spec.plate.side, fe.h], device=dev)
         wp.launch(
