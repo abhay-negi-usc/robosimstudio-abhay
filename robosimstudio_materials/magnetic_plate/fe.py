@@ -2,8 +2,11 @@
 """The plate's finite elements: Kirchhoff bending, a Foppl-von Karman membrane and the magnet, on Warp.
 
 The plate is a node grid. ``w`` is the deflection along the plate's own normal, in the frame of the
-proxy body the plate rides on, so a plate that is carried, tilted or flipped stays a small
-deflection. Every world has its own ``w``, ``v``, patch, bed plane and magnet constants.
+proxy body the plate rides on, and ``v`` its rate relative to the bed, which does not move: a node keeps its
+momentum when the body lifts or turns, so a node lying on the bed stays there (a rate taken in the body's
+frame would be thrown off the bed when the body stops turning), and the free part feels the body's normal and
+tilting acceleration through the FE's scaled inertia. Every world has its own ``w``, ``v``, patch, bed plane and
+magnet constants.
 
 A physics step is one launch, one CUDA block a world, that holds ``w`` and ``v`` in shared memory and runs
 ``membrane_cycles`` cycles of: the Airy stress function ``phi`` from minus E t times the Gaussian curvature of ``w``,
@@ -313,7 +316,11 @@ for (int cyc = 0; cyc < cycles; ++cyc) {
 #pragma unroll
         for (int k = 0; k < MP_K; ++k) {
             const int id = tid + k * MP_BD;
-            if (id < MP_NN) sqy[id] = sw[cur][id] + half * v[k];
+            if (id < MP_NN) {
+                const int j = id / MP_N, i = id - j * MP_N;
+                const float x = ((float)i - halfn) * MP_H, y = ((float)j - halfn) * MP_H;
+                sqy[id] = sw[cur][id] + half * (v[k] + (db0 + dbx * x + dby * y) / dt);
+            }
         }
         __syncthreads();
         const float* wf = sqy;
@@ -466,11 +473,14 @@ for (int cyc = 0; cyc < cycles; ++cyc) {
             if (hd > 0.5f) { acF += F; acTx += F * y; acTy -= F * x; }
             else if (g <= 0.02f * ell) acB += fmaxf(-F, 0.0f);
             acM -= fm;
-            float vn = (v[k] + dt * F / (msc * rt * A)) / (1.0f + zeta * dt) * (1.0f - hd);
-            float wr = w0 + dt * vn;
+            // v is the rate relative to the bed, so the node moves by it plus the bed's own rate in P's frame; the
+            // damping acts on the rate in P's frame, so a plate carried up with P is not dragged
+            const float ub = (db0 + dbx * x + dby * y) / dt;
+            float vn = ((v[k] + ub + dt * F / (msc * rt * A)) / (1.0f + zeta * dt) - ub) * (1.0f - hd);
+            float wr = w0 + dt * (vn + ub);
             float bn = b0n + bxn * x + byn * y;
             float wnew = hd > 0.5f ? 0.0f : fmaxf(wr, bn);
-            if (hd < 0.5f && wr <= bn) vn = fmaxf(vn, (db0 + dbx * x + dby * y) / dt);
+            if (hd < 0.5f && wr <= bn) vn = fmaxf(vn, 0.0f);
             v[k] = hd > 0.5f ? 0.0f : vn;
             wn[id] = wnew;
         }
