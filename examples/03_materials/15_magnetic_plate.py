@@ -335,6 +335,8 @@ def build(num_worlds: int = 2):
 
 
 def main(tilt_stiffness: float = 1000.0, steps: int | None = None) -> None:
+    from scipy.spatial.transform import Rotation
+
     sim = build(2)
     where = np.array([0.0, -0.5 * SIDE + PAD_HALF[0] + 0.001])  # the middle of the front edge, a corner
     drive = PadDrive(sim, where, tilt_stiffness)
@@ -349,15 +351,19 @@ def main(tilt_stiffness: float = 1000.0, steps: int | None = None) -> None:
         if k % 5:
             continue
         rd = plate.readings()
-        z = sim.pipeline.state_0.body_q.numpy().reshape(-1, 7)[plate.body :: plate._bpw][:, 2] - drive.plate_z
+        q = sim.pipeline.state_0.body_q.numpy().reshape(2, -1, 7)
         for w in range(2):
-            f_pads = -pw[w, 2]
-            mx, my = -pw[w, 3], pw[w, 4]
-            tau = float(np.hypot(f_pads * LEVER + mx, my))
-            f_fe = -rd["force"][w]
-            tau_fe = float(np.hypot(f_fe * LEVER, rd["torque_y"][w]))
+            z = q[w, plate.body, 2] - drive.plate_z
+            # the elements' force and moments on the plate, moved to the pads' centre, in world axes
+            turn = Rotation.from_quat(q[w, plate.body, 3:])
+            f = turn.apply([0.0, 0.0, rd["force"][w]])
+            centre = 0.5 * (q[w, drive.top, :3] + q[w, drive.bot, :3])
+            m = turn.apply([rd["torque_x"][w], rd["torque_y"][w], 0.0]) + np.cross(q[w, plate.body, :3] - centre, f)
+            f_pads, f_fe = -pw[w, 2], -f[2]
+            tau = float(np.hypot(-pw[w, 2] * LEVER - pw[w, 3], pw[w, 4]))
+            tau_fe = float(np.hypot(-f[2] * LEVER - m[0], m[1]))
             print(
-                f"{(k + 1) * substeps * 2e-3:5.2f}  {w:5d}  {int(rd['mode'][w]):4d}  {1e3 * z[w]:8.2f}  {f_pads:9.2f}  {f_fe:7.2f}  {tau:14.2f}  {tau_fe:12.2f}"
+                f"{(k + 1) * substeps * 2e-3:5.2f}  {w:5d}  {int(rd['mode'][w]):4d}  {1e3 * z:8.2f}  {f_pads:9.2f}  {f_fe:7.2f}  {tau:14.2f}  {tau_fe:12.2f}"
             )
 
 
