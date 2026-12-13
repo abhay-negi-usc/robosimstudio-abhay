@@ -271,20 +271,27 @@ for (int k = 0; k < MP_K; ++k) {
 }
 #if __MEMBRANE__
 for (int e = tid; e < MP_MM; e += MP_BD) sS[e] = dst_g.data[e];
-// out = S in S, scaled elementwise by scale when it is given; tmp is clobbered
+// out = S in S, scaled elementwise by scale when it is given; tmp is clobbered. Row m-1-j of S is row j with
+// the odd columns negated, so each product sums the even and odd terms once for a mirrored pair of outputs.
+#define MP_HM ((MP_M + 1) / 2)
 auto dst2 = [&](const float* in, float* tmp, float* outp, const float* scale) {
-    for (int e = tid; e < MP_MM; e += MP_BD) {
+    for (int e = tid; e < MP_HM * MP_M; e += MP_BD) {
         const int j = e / MP_M, i = e - j * MP_M;
-        float acc = 0.0f;
-        for (int q = 0; q < MP_M; ++q) acc += sS[j * MP_M + q] * in[q * MP_M + i];
-        tmp[e] = acc;
+        float ev = 0.0f, od = 0.0f;
+        for (int q = 0; q < MP_M; q += 2) ev += sS[j * MP_M + q] * in[q * MP_M + i];
+        for (int q = 1; q < MP_M; q += 2) od += sS[j * MP_M + q] * in[q * MP_M + i];
+        tmp[j * MP_M + i] = ev + od;
+        if (MP_M - 1 - j != j) tmp[(MP_M - 1 - j) * MP_M + i] = ev - od;
     }
     __syncthreads();
-    for (int e = tid; e < MP_MM; e += MP_BD) {
-        const int j = e / MP_M, i = e - j * MP_M;
-        float acc = 0.0f;
-        for (int q = 0; q < MP_M; ++q) acc += tmp[j * MP_M + q] * sS[q * MP_M + i];
-        outp[e] = scale ? acc * scale[e] : acc;
+    for (int e = tid; e < MP_M * MP_HM; e += MP_BD) {
+        const int j = e / MP_HM, i = e - j * MP_HM;
+        float ev = 0.0f, od = 0.0f;
+        for (int q = 0; q < MP_M; q += 2) ev += tmp[j * MP_M + q] * sS[q * MP_M + i];
+        for (int q = 1; q < MP_M; q += 2) od += tmp[j * MP_M + q] * sS[q * MP_M + i];
+        const int a = j * MP_M + i, b = j * MP_M + MP_M - 1 - i;
+        outp[a] = scale ? (ev + od) * scale[a] : ev + od;
+        if (MP_M - 1 - i != i) outp[b] = scale ? (ev - od) * scale[b] : ev - od;
     }
     __syncthreads();
 };
@@ -531,7 +538,14 @@ def make_step_kernel(n: int, h: float, block: int, membrane: bool, stride: int):
         cycles: int,
     ): ...
 
-    @wp.kernel(module="unique")
+    # The step is latency bound: its blocks wait on their own syncs, so it runs as fast as a multiprocessor holds
+    # blocks. Shared memory caps that at 100 KB (the consumer GPUs' size) over a block's arrays; the registers are
+    # capped to match, up to 4 blocks, past which they would spill.
+    nn, m = n * n, (n - 1) // stride - 1
+    smem = 4 * (7 * nn + 8 + (m * m + 8 * m - 8 if membrane else 0)) + nn
+    blocks = max(1, min(4, 100 * 1024 // (smem + 1024)))
+
+    @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block, blocks))
     def step(
         w_g: wp.array[float],
         v_g: wp.array[float],
