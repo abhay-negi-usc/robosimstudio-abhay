@@ -91,7 +91,8 @@ class PlateSpec:
         youngs_modulus: E [Pa]. PLACEHOLDER (steel).
         poisson_ratio: nu.
         density: rho [kg/m^3].
-        nodes: Nodes along each side.
+        nodes: Nodes along each side. Measured against the 33-element Foppl-von Karman reference's clamped middle and
+            corner pinches (force and moment, 0.5 to 20 mm of lift): 25 nodes within 6%, 17 within 15%.
         mass_scale: Multiplier on the FE's inertia; weight and statics are unchanged.
         damping: Viscous rate on the FE's own motion [1/s].
         membrane: Carry the Foppl-von Karman membrane stress. Off is linear Kirchhoff bending.
@@ -113,7 +114,7 @@ class PlateSpec:
     density: float = field(
         default=7850.0, metadata=ui(tier=REBUILD, unit="kg/m^3", range=(1.0e3, 1.0e4), group="plate")
     )
-    nodes: int = field(default=33, metadata=ui(tier=REBUILD, range=(9, 36), group="numerics"))
+    nodes: int = field(default=25, metadata=ui(tier=REBUILD, range=(9, 36), group="numerics"))
     mass_scale: float = field(default=30.0, metadata=ui(tier=REBUILD, log=True, range=(1.0, 300.0), group="numerics"))
     damping: float = field(default=12.0, metadata=ui(tier=LIVE, unit="1/s", range=(0.0, 400.0), group="numerics"))
     membrane: bool = field(default=True, metadata=ui(tier=REBUILD, group="numerics"))

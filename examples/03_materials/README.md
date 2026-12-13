@@ -375,7 +375,7 @@ A flexible steel plate lies on a magnetic bed with its front edge 12 mm over the
 that edge in world 0 and on a corner in world 1, then lift at 2 cm/s. The clip is world 0, rendered headless.
 
 The plate is a proxy body the pads really touch (MuJoCo contacts with friction, nothing welded) and a
-Kirchhoff plate on a 33 x 33 node grid behind it, in its own frame, that holds the contact patch, bends,
+Kirchhoff plate on a 25 x 25 node grid behind it, in its own frame, that holds the contact patch, bends,
 and feels the bed's magnet through a per-cell pressure that falls off with the gap. Its normal force and
 torque go onto the proxy body, so what the pads feel is read off their contacts, the way a force sensor behind
 them would: this script prints that reading beside the finite elements' own, as `F` (the lift force) and
