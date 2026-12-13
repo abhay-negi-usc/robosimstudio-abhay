@@ -5,6 +5,8 @@
 * A plate lying on the bed is pressed down by its weight plus the magnet's pull, and the pull is the
   pressure times the footprint when the plate lies flat on the bed.
 * A reset flattens one world and leaves the others alone, and draws that world's magnet from the ranges.
+* A plate peeled from the middle of its front edge comes off the bed whole by 40 mm of lift and hangs from
+  its patch: its far edge does not hold it, pivoting, on the last row's magnet.
 """
 
 from __future__ import annotations
@@ -64,6 +66,22 @@ class TestKernelStatics(unittest.TestCase):
         np.testing.assert_allclose(out[:, FE.OUT_PULL], pull, rtol=0.02)
         np.testing.assert_allclose(out[:, FE.OUT_BED_LOAD], pull + weight, rtol=0.02)
         np.testing.assert_allclose(out[:, FE.OUT_ATTACHED], p.side**2, rtol=0.02)
+
+    def test_a_plate_peeled_from_its_edge_comes_off_whole(self):
+        fe, FE, wp = _engine(nworld=1)
+        n, p = fe.n, fe.plate
+        mask = np.zeros((1, n, n), np.float32)
+        mask[:, 0:2, n // 2 - 1 : n // 2 + 2] = 1.0
+        _set(wp, fe.hold, mask)
+        bed = np.zeros((1, 3), np.float32)
+        for k in range(1500):
+            bed[:, 0] = -min(0.04, k * 2e-3 * 0.02)
+            _set(wp, fe.bed, bed)
+            fe.step()
+        out = fe.out.numpy()
+        weight = p.side**2 * p.thickness * p.density * 9.81
+        self.assertEqual(0.0, float(out[0, FE.OUT_ATTACHED]))
+        np.testing.assert_allclose(-out[0, FE.OUT_FZ], weight, rtol=0.05)
 
     def test_a_reset_touches_only_the_flagged_worlds(self):
         fe, _, wp = _engine(pressure_range=(0.5, 2.0))

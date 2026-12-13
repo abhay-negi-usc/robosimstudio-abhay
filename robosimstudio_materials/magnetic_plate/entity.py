@@ -29,9 +29,9 @@ Each world is in one of five modes (:mod:`~robosimstudio_materials.magnetic_plat
 * ``FAULT``: the world's elements or ``P`` went non-finite. Nothing more goes onto ``P`` and the elements idle, so the
   other worlds step on; terminal until that world is reset. ``readings()["faults"]`` counts the times per world.
 
-A world whose plate slopes more than ``slope_limit`` in ``P``'s frame is past what a small-slope plate describes (its
-membrane went non-finite 5 to 30 control steps later, at 69 to 81 mm of lift): it is carried rigidly from then on,
-and ``readings()["beyond_model"]`` says so until a reset, for the caller to end the episode.
+A world whose plate slopes more than ``slope_limit`` in ``P``'s frame is past what a small-slope plate describes: it is
+carried rigidly from then on, and ``readings()["beyond_model"]`` says so until a reset, for the caller to end the
+episode.
 
 The contacts and the weld's force are read after every substep's solve, on the device, so a captured graph runs the
 whole thing.

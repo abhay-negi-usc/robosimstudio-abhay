@@ -24,7 +24,9 @@ Bending is the Hessian-form finite difference of the Kirchhoff energy
 ``D/2 (kxx^2 + kyy^2 + 2 nu kxx kyy) + D (1 - nu) kxy^2``; the membrane is the energy
 ``1/2 N : grad w grad w`` at the cell centres with ``N`` frozen for the step. The edges are free and
 traction free (``phi = dphi/dn = 0``). The magnet is the exact integral of ``P exp(-gap / l)`` over a
-node's cell for a gap that is linear across the cell, so the force is smooth in the cell's slope.
+node's cell for a gap that is linear across the cell, so the force is smooth in the cell's slope. An edge node's
+cell lies on its inward side only: a centred one let the far edge's row hold down a plate pivoting on it past
+75 mm of lift.
 The bed is a plane in the plate's frame that the nodes cannot go below (a projection), the patch a
 set of nodes held at ``w = 0``; the held nodes at its rim also have zero slope, by mirroring the free
 neighbour's height across them, and the moment that clamp reacts is added to the torque the plate
@@ -467,7 +469,11 @@ for (int cyc = 0; cyc < cycles; ++cyc) {
             float g = w0 - (b0 + bx * x + by * y);
             float sx = (i > 0 && i < MP_N - 1) ? (w[id + 1] - w[id - 1]) * inv2h : (i == 0 ? (w[id + 1] - w0) * invh : (w0 - w[id - 1]) * invh);
             float sy = (j > 0 && j < MP_N - 1) ? (w[id + MP_N] - w[id - MP_N]) * inv2h : (j == 0 ? (w[id + MP_N] - w0) * invh : (w0 - w[id - MP_N]) * invh);
-            float e = -fmaxf(g, 0.0f) / ell + lnsinhc((sx - bx) * MP_H / (2.0f * ell)) + lnsinhc((sy - by) * MP_H / (2.0f * ell));
+            // an edge node's cell lies on its inward side only: half as wide, its centre a quarter spacing in
+            const float ox = i == 0 ? 0.25f * MP_H : (i == MP_N - 1 ? -0.25f * MP_H : 0.0f);
+            const float oy = j == 0 ? 0.25f * MP_H : (j == MP_N - 1 ? -0.25f * MP_H : 0.0f);
+            const float ex = (ox != 0.0f ? 0.5f : 1.0f) * MP_H, ey = (oy != 0.0f ? 0.5f : 1.0f) * MP_H;
+            float e = -fmaxf(g + (sx - bx) * ox + (sy - by) * oy, 0.0f) / ell + lnsinhc((sx - bx) * ex / (2.0f * ell)) + lnsinhc((sy - by) * ey / (2.0f * ell));
             float fm = (g > reach) ? 0.0f : -A * mg[k] * peff * expf(fminf(e, 0.0f));
             F += fm - A * rt * gn;
             float hd = hold[k];
