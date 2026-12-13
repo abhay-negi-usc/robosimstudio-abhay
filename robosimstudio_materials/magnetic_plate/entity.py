@@ -20,7 +20,8 @@ Each world is in one of five modes (:mod:`~robosimstudio_materials.magnetic_plat
 
 * ``SEATED``: a six-degree-of-freedom spring holds ``P`` where it was built, the finite elements idle.
 * ``GRIPPED``: welded. The contact patch (found from the contacts, in ``P``'s frame) holds the nodes it covers, the
-  bed becomes a plane in ``P``'s frame, and the finite elements' normal force and torque go onto ``P``. ``P``'s own
+  bed becomes a plane in ``P``'s frame (starting where the seat's spring left ``P`` and settling onto the bed in
+  ``ENTRY_TIME``), and the finite elements' normal force and torque go onto ``P``. ``P``'s own
   weight is cancelled (the elements carry the plate's). In the plane, the attached nodes hold ``P`` by a stick spring
   that lets go at mu times their load on the bed.
 * ``CARRIED``: welded with nothing on the bed for ``carry_steps``: the elements idle and ``P`` is a rigid body of
@@ -147,6 +148,12 @@ contacts a couple of millimetres before the faces meet, and those push with noth
 
 MAX_FINGERS = 4
 """The most fingers a plate keeps a weld row for."""
+
+ENTRY_TIME = 0.05
+"""How fast the elements' bed reaches the true bed after a grip starts [s], as a time constant. The seated plate stands
+on its seat's spring, which the first finger to close presses in or lifts by up to a millimetre; the elements start
+flat, so the bed starts where that left the plate and closes the gap at this pace. Started on the true bed, half a
+millimetre of it put 1000 N on the plate in one step, threw it off the pads and could take the elements non-finite."""
 
 EQUALITY = wp.constant(0)
 """MuJoCo's constraint type of an equality row (``mjCNSTR_EQUALITY``)."""
@@ -511,9 +518,12 @@ def _pose(
     fresh: wp.array[int],
     bed: wp.array2d[float],
     bed_prev: wp.array2d[float],
+    entry: wp.array2d[float],
+    decay: float,
     wpar: wp.array2d[float],
 ):
-    # The bed in P's frame: the horizontal plane at the seat's height, z_world = seat_z.
+    # The bed in P's frame: the horizontal plane at the seat's height, z_world = seat_z, offset by what is left of
+    # the plate's offset from it when the grip started (ENTRY_TIME).
     w = wp.tid()
     tf = body_q[body + w * bpw]
     q = wp.transform_get_rotation(tf)
@@ -521,11 +531,13 @@ def _pose(
     ry = wp.quat_rotate(q, wp.vec3(0.0, 1.0, 0.0))
     rz = wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))
     c = wp.max(rz[2], 0.2)
-    bed[w, 0] = (seat[w, 2] - wp.transform_get_translation(tf)[2]) / c
-    bed[w, 1] = -rx[2] / c
-    bed[w, 2] = -ry[2] / c
-    if fresh[w] == 1:
-        for k in range(3):
+    true_bed = wp.vec3((seat[w, 2] - wp.transform_get_translation(tf)[2]) / c, -rx[2] / c, -ry[2] / c)
+    for k in range(3):
+        if fresh[w] == 1:
+            entry[w, k] = -true_bed[k]
+        bed[w, k] = true_bed[k] + entry[w, k]
+        entry[w, k] = entry[w, k] * decay
+        if fresh[w] == 1:
             bed_prev[w, k] = bed[w, k]
     wpar[w, 2] = GRAVITY * rz[2]
     wpar[w, 3] = 1.0
@@ -757,7 +769,7 @@ class EntityMagneticPlate(EntityRigid):
         self._runs, self._fresh = zi(nw, 3), zi(nw)
         self._counts, self._box, self._patch = zi(nw, 2), zf(nw, 4), zf(nw, 4)
         self._face_n, self._finger_n = zf(nw, 2), zf(nw, MAX_FINGERS)
-        self._seat, self._anchor = zf(nw, 7), zf(nw, 3)
+        self._seat, self._anchor, self._entry = zf(nw, 7), zf(nw, 3), zf(nw, 3)
         self._faults, self._beyond, self._slips, self._slipping = zi(nw), zi(nw), zi(nw), zi(nw)
         self._weld_on = wp.full(nw, -1, dtype=int, device=dev)
         self._weld_face, self._grip = zi(nw), zf(nw)
@@ -781,7 +793,10 @@ class EntityMagneticPlate(EntityRigid):
         wp.launch(_patch, dim=(nw, n, n), inputs=[self._fresh, self._patch, fe.hold, spec.plate.side, fe.h], device=dev)
         wp.launch(
             _pose, dim=nw, device=dev,
-            inputs=[state.body_q, self.body, self._bpw, self._seat, self.mode, self._fresh, fe.bed, fe.bed_prev, fe.wpar],
+            inputs=[
+                state.body_q, self.body, self._bpw, self._seat, self.mode, self._fresh, fe.bed, fe.bed_prev,
+                self._entry, float(np.exp(-dt / ENTRY_TIME)), fe.wpar,
+            ],
         )  # fmt: skip
         fe.step()
         wp.launch(

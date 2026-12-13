@@ -119,6 +119,45 @@ class TestExample(unittest.TestCase):
         self.assertNotEqual(3, int(readings["mode"][1]))
         self.assertTrue(np.isfinite(plate.fe.w.numpy()).all())
 
+    def test_a_plate_pressed_into_its_bed_by_the_first_pad_stays_on_its_seat_through_the_grip(self):
+        # A light pad that closes first presses the seated plate's edge 20 N into its bed, against the seat's spring,
+        # sinking and tilting it. Started on the bed the plate was pressed off, the flat elements put the pressed
+        # edge a millimetre under the bed, which throws the plate 6 mm up in the pads of a weak grip.
+        from unittest import mock
+
+        import warp as wp
+
+        from robosimstudio.core.schedule import Stage
+
+        ex = _example()
+        edge = 0.5 * ex.SIDE
+
+        @wp.kernel
+        def press(body_f: wp.array[wp.spatial_vector], mode: wp.array[int], body: int):
+            if mode[0] == 0:  # 20 N down on the front edge, y = -edge: the force and its moment about the centre
+                body_f[body] = body_f[body] + wp.spatial_vector(
+                    wp.vec3(0.0, 0.0, -20.0), wp.vec3(20.0 * edge, 0.0, 0.0)
+                )
+
+        with mock.patch.object(ex, "PAD_MASS", 0.3), mock.patch.object(ex, "GRIP_FORCE", 40.0):
+            sim = ex.build(1)
+            drive = ex.PadDrive(sim, np.array([0.0]))
+            plate = sim["plate"].entity
+            pipe = sim.pipeline
+            stage = lambda state, dt: wp.launch(press, 1, [state.body_f, plate.mode, plate.body])  # noqa: E731
+            pipe.schedule.add(Stage(name="press", fn=stage, phase="rigid_force"))
+            pipe.invalidate_graph()
+            substeps = int(pipe.substeps)
+            seat = float(plate._seat.numpy()[0, 2])
+            rise = []
+            for _ in range(int((ex.CLOSE_TIME + ex.DWELL_TIME) / (substeps * 2e-3))):
+                sim.run(1)
+                drive.read(substeps)
+                if int(plate.readings()["mode"][0]) == 1:
+                    rise.append(float(pipe.state_0.body_q.numpy()[plate.body, 2]) - seat)
+        self.assertGreater(len(rise), 0)
+        self.assertLess(max(rise), 1.0e-3)
+
     def test_a_one_world_plate_touches_its_pads_and_never_its_bed(self):
         # One world builds the bed on the world body, where MuJoCo has no body pair to exclude; a scene past Newton's
         # exact collision-mask compile (forced here, as a 256-shape cell would) is left to masks that let the pair be.
