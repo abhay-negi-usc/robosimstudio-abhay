@@ -98,11 +98,11 @@
 
 ## [10 A Real UR5 Cell](10_ur5_cell/README.md)
 
-| [Pick and place, in the twin](10_ur5_cell/00_sim_pick_place.py) |
-|---|
-| <img src="10_ur5_cell/media/00_sim_pick_place.webp" width="240"> |
+| [Pick and place, in the twin](10_ur5_cell/00_sim_pick_place.py) | [A USB cord](10_ur5_cell/01_sim_usb_pick_place.py) |
+|---|---|
+| <img src="10_ur5_cell/media/00_sim_pick_place.webp" width="240"> | <img src="10_ur5_cell/media/01_sim_usb_pick_place.webp" width="240"> |
 
-The same graph on the real arm: [`run_real.py`](10_ur5_cell/run_real.py).
+The same graphs on the real arm: [`run_real.py`](10_ur5_cell/run_real.py).
 
 ## [Live Scene Editing](live/README.md)
 
