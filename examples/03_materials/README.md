@@ -374,13 +374,14 @@ A flexible steel plate lies on a magnetic bed with its front edge 12 mm over the
 (19.8 x 7.9 mm, 4 kg, driven in position, 235 N of grip each, like a servo gripper) close on the middle of
 that edge in world 0 and on a corner in world 1, then lift at 2 cm/s. The clip is world 0, rendered headless.
 
-The plate is a proxy body of the sheet's own 0.26 kg that the pads really touch (MuJoCo contacts with
-friction) and that a weld holds to the pad with the stronger touch once they pinch it, up to what the pinch's
-friction can carry; behind it a Kirchhoff plate on a 25 x 25 node grid, in its own frame, holds the contact patch,
-bends, and feels the bed's magnet through a per-cell pressure that falls off with the gap. Its normal force and
-torque go onto the proxy body, so what the pads feel is read off their contacts and the weld, the way a force sensor
-behind them would: this script prints that reading beside the finite elements' own, as `F` (the lift force) and
-`tau` (the moment at a sensor 161.6 mm behind the pads) against the 100 N and 5 N m the real sensor can carry.
+The plate is its mesh, a sheet of 25 x 25 nodes that move freely in 3D at the steel's own mass (a Foppl-von
+Karman membrane that keeps its cells' area, and Kirchhoff bending), and nothing else: no rigid body stands in for it. The
+pads' two faces hold the cells they cover (the nodes at the pair's mid-plane, in the plane on bristle springs that
+stick up to the faces' friction on the grip force and slide past it), the magnet pulls each cell per its gap, and the
+bed and the pads hold up what they touch. What the sheet puts on the pads is read as a force sensor behind them
+would: its clamp on the pair and its press on the pads' faces outside it. This script prints `F` (the lift force)
+and `tau` (the moment at a sensor 161.6 mm behind the pads) against the 100 N and 5 N m the real sensor can
+carry.
 
 Every number about the plate and the magnet is a placeholder (`rss.magnetic_plate`'s docstring says
 which), chosen so the middle of the edge is out of reach of the sensor and a corner is within it.
