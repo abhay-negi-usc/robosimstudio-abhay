@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Holds ``door_backend.DoorBackend`` (and the runtime under it) to the training code: on simulated rollouts of a checkpoint,
-the backend's 69 inputs, joint targets and actions must be the training environment's and network's, from the same state, with
-the camera's looks put in through the backend's seam (``sight``) and the rest as ``Observation``s.
+the backend's inputs (69, or a closer's 75), joint targets and actions must be the training environment's and network's, from the
+same state, with the camera's looks put in through the backend's seam (``sight``) and the rest as ``Observation``s. A closer
+checkpoint (``args.close``) runs in its own training environment: open-door starts, the hand-over's among them.
 
     uv run python examples/10_ur5_cell/door_rl/test_runtime_parity.py runs/ppo_door_v5_aware/latest.pt
 """
@@ -20,8 +21,29 @@ from train_door import ActorCritic
 ckpt = sys.argv[1] if len(sys.argv) > 1 else "runs/ppo_door_v5_aware/latest.pt"
 n, steps = 16, 60
 E.F_NOISE, E.TAU_NOISE = 0.0, 0.0  # the environment's sensor noise is the training's, not the cell's
-env = F.FreeDoorFleet(num_worlds=n, seed=3, demo_start_share=0.2, scatter_share=0.3, place_scale=1.0, aware=True)
 ck = torch.load(ckpt, map_location="cpu", weights_only=False)
+if ck["settings"]["args"].get("close"):
+    import backend_testlib as L
+
+    a_ = ck["settings"]["args"]
+    env = L.free_env(
+        ck, n, seed=3, close=True, abs_obs=bool(a_.get("abs_obs")), close_start_share=0.6,
+        ring_scale=float(ck.get("ring_scale", 0.0)), start_spread=float(ck.get("start_spread", 0.0)),
+    )  # fmt: skip
+    _reset_worlds = env._reset_worlds
+
+    def _reset_known(worlds):
+        """The world's own arm speed gain and sensor bias (``rand``) are the real cell's, unknown to the runtime: off here."""
+        _reset_worlds(worlds)
+        env.vgain[worlds], env.ft_bias[worlds] = 1.0, 0.0
+
+    env._reset_worlds = _reset_known
+    F.BASE_HANDLE_NOISE = 0.0  # the base camera's measurement noise: a sighting on the circle is the sim's handle
+else:
+    env = F.FreeDoorFleet(
+        num_worlds=n, seed=3, demo_start_share=0.2, scatter_share=0.3, place_scale=1.0, aware=True,
+        ring_scale=float(ck.get("ring_scale", 0.0)), start_spread=float(ck.get("start_spread", 0.0)),
+    )  # fmt: skip
 ac = ActorCritic(ck["model"]["actor.0.weight"].shape[1], ck["model"]["critic.0.weight"].shape[1], 7)
 ac.load_state_dict(ck["model"])
 policy = RT.Policy(ckpt)
@@ -37,12 +59,18 @@ checks = {
     "limits": (RT.F_LIMIT, RT.TAU_LIMIT) == (E.F_LIMIT, E.TAU_LIMIT),
     "chain": (RT.V_MAX, RT.W_MAX, RT.LEAD_MAX, RT.ROT_LEAD_MAX, RT.Q_STEP_MAX)
     == (F.V_MAX, F.W_MAX, F.LEAD_MAX, F.ROT_LEAD_MAX, F.Q_STEP_MAX)
-    and all(np.allclose(a, b) for a, b in zip(RT.WORKSPACE, F.WORKSPACE, strict=True)),
+    and all(np.allclose(a, b) for a, b in zip(RT.WORKSPACE, F.WORKSPACE, strict=True))
+    and RT.RING_RADIUS == F.RING_RADIUS,
     "obs": (RT.AGE_MAX, RT.PROX_REACH, RT.PLACE_YAW_RANGE) == (F.AGE_MAX, F.PROX_REACH, F.PLACE_RANGE[2]),
     "printer": np.allclose(RT.NOMINAL_ORIGIN, origin, atol=1e-4)
     and abs(RT.NOMINAL_YAW - yaw0) < 1e-4
     and RT.HINGE == printer_door.HINGE
-    and RT.GLASS == printer_door.GLASS
+    and RT.GLASS_BOX == printer_door.GLASS_BOX
+    and np.allclose(RT.GLASS, printer_door.GLASS)
+    and (RT.HANDLE_X, RT.HANDLE_Y, RT.HANDLE_R) == (printer_door.HANDLE_X, printer_door.HANDLE_Y, printer_door.HANDLE_R)
+    and (RT.HANDLE_H, RT.HANDLE_Z0, RT.HANDLE_FOOT_Z0)
+    == (printer_door.HANDLE_H, printer_door.HANDLE_Z0, printer_door.HANDLE_FOOT_Z0)
+    and abs(RT.DOOR_SPAN - printer_door.DOOR_SPAN) < 1e-9
     and RT.CASE == printer_door.CASE
     and RT.AMS == printer_door.AMS
     and np.allclose(RT.HANDLE_LOCAL, F.HANDLE_LOCAL, atol=1e-6),
@@ -96,7 +124,8 @@ def sight(w, t):
 
 logged = []
 worst_chunk = 0.0
-worst_obs, worst_q, worst_a, rejected, sights = np.zeros(RT.OBS_DIM), 0.0, 0.0, 0, 0
+worst_obs, worst_q, worst_a, rejected, sights = np.zeros(env.OBS_DIM), 0.0, 0.0, 0, 0
+U_COL = RT.U_PEAK_COL_ABS if policy.abs_obs else RT.U_PEAK_COL
 step_of = np.zeros(n, dtype=int)
 for w in range(n):
     start(w, 0)
@@ -117,13 +146,14 @@ for _ in range(steps):
             env.wrench[w],
             float(env.u_period[w, 0] * RT.F_LIMIT),
             float(env.u_period[w, 1] * RT.TAU_LIMIT),
+            qd=env.joint_qd[w, env.arm_dof],
         )
         c = be.infer(o)
         chunks[w] = c
         x = c.info["x"].copy()
         worst_chunk = max(worst_chunk, float(np.abs(c.q_targets[1] - env.q_tgt[w]).max()) if step_of[w] == 0 else 0.0)
         if policy.upeak_cap > 0:
-            x[RT.U_PEAK_COL] = min(x[RT.U_PEAK_COL], policy.upeak_cap)
+            x[U_COL] = min(x[U_COL], policy.upeak_cap)
         d_ = np.abs(x - obs[w])
         worst_obs = np.maximum(worst_obs, d_)
         worst_a = max(worst_a, float(np.abs(c.info["a"] - a[w]).max()))

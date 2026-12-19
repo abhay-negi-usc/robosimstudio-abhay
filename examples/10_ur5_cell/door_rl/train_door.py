@@ -143,6 +143,12 @@ def main() -> None:
     ap.add_argument(
         "--demo-start-share", type=float, default=0.3, help="free: episodes started part-way along the demo"
     )
+    ap.add_argument(
+        "--demo",
+        default="",
+        help="free: a recorded demo (demos_1217/<name>.npz, <name>_states.npz) for the expert and the part-way starts; "
+        "empty is the clean demo; a resume carries the checkpoint's",
+    )
     ap.add_argument("--init-actor", default="", help="an actor (and its normaliser) to start from, e.g. bc_door.py's")
     ap.add_argument(
         "--init-from",
@@ -350,6 +356,13 @@ def main() -> None:
         "40 s caps one that has not shut. Not with --release",
     )
     ap.add_argument(
+        "--close-after-share",
+        type=float,
+        default=0.0,
+        help="with --close: the share of episodes that start with the door shut and the fingertip out "
+        "(make_after_starts.py's starts_after.npz); --close-start-share is of the rest",
+    )
+    ap.add_argument(
         "--close-start-share",
         type=float,
         default=0.0,
@@ -370,6 +383,85 @@ def main() -> None:
         help="with --close: one more actor input, 1 when the door is at or under "
         "0.75 deg and 0 when not (a wired door switch read by the controller); half the episodes read it one policy "
         "step late. The critic's input takes it too. Resume from a checkpoint widened by widen_shut.py",
+    )
+    ap.add_argument(
+        "--closed-deg",
+        type=float,
+        default=0.75,
+        help="with --close: the door at or under this angle [deg] is closed (the closing stage pays down to it; the way out, the "
+        "press on the door and the finish start there)",
+    )
+    ap.add_argument(
+        "--confirm-sightings",
+        type=int,
+        default=0,
+        help="with --close: the finish also waits for this many camera sightings from separate steps, each reading the door at "
+        "or under --confirm-deg, taken while the door was closed; 0 is off",
+    )
+    ap.add_argument(
+        "--confirm-deg",
+        type=float,
+        default=-1.0,
+        help="with --confirm-sightings: the most a sighting may read the door's angle [deg]; -1 is --closed-deg",
+    )
+    ap.add_argument(
+        "--step-points",
+        type=float,
+        default=0.0,
+        help="points taken every policy step (a cost on time); 0 is off",
+    )
+    ap.add_argument(
+        "--shut-points",
+        type=float,
+        default=0.0,
+        help="--close: points, once, for the door's closing (the sim's angle at or under --closed-deg); 0 is off",
+    )
+    ap.add_argument(
+        "--press-free-n",
+        type=float,
+        default=E.DOOR_FREE_N,
+        help="the tool's press on the door after it has opened (--close: shut) costs only past this [N]",
+    )
+    ap.add_argument(
+        "--press-points",
+        type=float,
+        default=0.0,
+        help="--close: points for a light press on the shut door (--press-pay-n, the wrist's torque under "
+        "PRESS_TAU), a PRESS_HOLD_STEPS-th a step, at most this many an episode; a press up to --press-free-n does not "
+        "cost the finish; 0 is off",
+    )
+    ap.add_argument(
+        "--press-pay-n",
+        type=float,
+        nargs=2,
+        default=list(E.PRESS_BAND_N),
+        metavar=("LO", "HI"),
+        help="--press-points: the press on the shut door that pays [N]; under --press-free-n leaves a gap that neither "
+        "pays nor costs",
+    )
+    ap.add_argument(
+        "--look-points",
+        type=float,
+        default=0.0,
+        help="--close --env free --aware: points, the best so far, for how squarely the wrist camera faces the handle once "
+        "the door has closed and the fingertip is out; 0 is off",
+    )
+    ap.add_argument(
+        "--wrist-near",
+        type=float,
+        default=0.20,
+        help="--env free: the nearest the wrist camera finds the handle [m, along its view] (the real detector: 0.17)",
+    )
+    ap.add_argument(
+        "--finger-mask",
+        action="store_true",
+        help="--env free: the wrist camera misses the handle where the gripper's fingers block its image",
+    )
+    ap.add_argument(
+        "--abs-obs",
+        action="store_true",
+        help="free, with --aware: the actor's input as absolute positions in the base frame (door_env_free.ABS_OBS, 75) in "
+        "place of the hand-relative ones and the distances to the printer; the critic's is unchanged",
     )
     ap.add_argument(
         "--grip-comp",
@@ -505,6 +597,8 @@ def main() -> None:
         ap.error("--close-door-max needs --close")
     if args.shut_input and not args.close:
         ap.error("--shut-input needs --close")
+    if args.abs_obs and not (args.env == "free" and args.aware):
+        ap.error("--abs-obs needs --env free and --aware")
 
     out = HERE / "runs" / args.name
     out.mkdir(parents=True, exist_ok=True)
@@ -526,6 +620,8 @@ def main() -> None:
             if args.resume
             else 0.0
         )
+    if not args.demo and args.resume:  # a resume carries the checkpoint's demo on
+        args.demo = torch.load(args.resume, map_location="cpu", weights_only=False)["settings"]["args"].get("demo", "")
     table_clear = args.table_clear
     if table_clear < 0:  # a resume carries the checkpoint's on (one saved before it was a setting has it off)
         table_clear = (
@@ -574,8 +670,22 @@ def main() -> None:
             upeak_cap=args.upeak_cap,
             close=args.close,
             close_start_share=args.close_start_share,
+            close_after_share=args.close_after_share,
             close_door_max=args.close_door_max,
             shut_input=args.shut_input,
+            abs_obs=args.abs_obs,
+            closed_deg=args.closed_deg,
+            confirm_sightings=args.confirm_sightings,
+            confirm_deg=None if args.confirm_deg < 0 else args.confirm_deg,
+            step_points=args.step_points,
+            shut_points=args.shut_points,
+            look_points=args.look_points,
+            press_free_n=args.press_free_n,
+            press_points=args.press_points,
+            press_pay_n=tuple(args.press_pay_n),
+            wrist_near=args.wrist_near,
+            finger_mask=args.finger_mask,
+            demo=args.demo or None,
         )
     else:
         env = E.DoorFleet(
@@ -923,6 +1033,9 @@ def main() -> None:
         "handoff_episodes",
         "handoff_cleared_rate",
         "fresh_cleared_rate",
+        "after_episodes",
+        "after_cleared_rate",
+        "pressed_rate",
     ]
     if env.table_clear > 0:
         fields += ["table_clear_points", "table_clear_rate", "table_clear_steps", "tool_low_mm"]
@@ -1005,6 +1118,8 @@ def main() -> None:
             "slam": [],
             "reopen": [],
             "handoff": [],
+            "after": [],
+            "pressed": [],
         }
         rs_done = {"released": [], "failed": [], "rto": [], "rel_s": [], "dpush": []}
         tclear: dict[str, list[float]] = {"points": [], "steps": [], "low": []}
@@ -1068,6 +1183,8 @@ def main() -> None:
                         finished["slam"].append(float(info["slam_dps"][w]))
                         finished["reopen"].append(bool(info["reopened"][w]))
                         finished["handoff"].append(bool(info["close_start"][w]))
+                        finished["after"].append(bool(info["after_start"][w]))
+                        finished["pressed"].append(bool(info["pressed"][w]))
                     finished["kicks"].append(float(info["kicks"][w]))
                     finished["losses"].append(float(info["contact_losses"][w]))
                     finished["shut"].append(float(info["shut_share"][w]))
@@ -1247,6 +1364,8 @@ def main() -> None:
         }
         if args.close:
             hand = np.array(finished["handoff"], dtype=bool)
+            after = np.array(finished["after"], dtype=bool)
+            fresh = ~hand & ~after
             row |= {
                 "shut_rate": float(np.mean(finished["closed"])) if k else float("nan"),
                 "cleared_rate": float(np.mean(finished["cleared"])) if k else float("nan"),
@@ -1261,7 +1380,10 @@ def main() -> None:
                 "reopen_rate": float(np.mean(finished["reopen"])) if k else float("nan"),
                 "handoff_episodes": int(hand.sum()),
                 "handoff_cleared_rate": _rate(finished["cleared"], hand) if hand.any() else float("nan"),
-                "fresh_cleared_rate": _rate(finished["cleared"], ~hand) if (~hand).any() else float("nan"),
+                "fresh_cleared_rate": _rate(finished["cleared"], fresh) if fresh.any() else float("nan"),
+                "after_episodes": int(after.sum()),
+                "after_cleared_rate": _rate(finished["cleared"], after) if after.any() else float("nan"),
+                "pressed_rate": float(np.mean(finished["pressed"])) if k else float("nan"),
             }
         if env.table_clear > 0:
             row |= {

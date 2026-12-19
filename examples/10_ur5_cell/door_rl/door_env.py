@@ -212,6 +212,18 @@ CLOSE_DOOR_POINTS = 1.0
 """``close``: :data:`DOOR_POINTS` from the step the door shuts. The closing run (c1) at 0.3 held about 41 N on the shut door
 (updates 500-600) while the scripted closer pressed about 1 N; at 1.0 (from 620) about 30 N. At 3.0 (1100-1220) the press
 fell but no fewer episodes cleared within the real stop: the trips became timeouts. A step costs at most about 10 points."""
+PRESS_BAND_N = (5.0, 20.0)
+PRESS_HOLD_STEPS = 3
+PRESS_TAU = 4.0
+"""``close`` with ``press_points``: the press on the shut door that pays: each step the tool presses on the door within
+the paying band (``press_pay_n``, :data:`PRESS_BAND_N` by default) [N] while the real stop's torque reading stays under :data:`PRESS_TAU` [N m] pays a
+:data:`PRESS_HOLD_STEPS`-th of the points, until they are all paid (0.3 s of it). The torque bound is the twist's (the trips at the
+shut are the wrist's: over 70% on torque alone, c7/c8 at 3000), over what the push itself reads: the fingertip is 0.16 m in
+front of the sensor, so a straight 20 N push reads 3.2 N m with the tool's weight on top (2 N m, the first c9's bound, let
+only 12 N through and held 0.4% of episodes to it). A press after the shut up to ``press_free_n`` with the torque under
+the same bound does not count in the finish's force factor either, paid or not: it would cost the finish about what the
+press pays. A paying band that stops short of ``press_free_n`` leaves a gap between them that neither pays nor costs, so
+the policy aiming for the band does not overshoot into the cost (the user's, 2026-12-16: pay up to 10 N, cost from 20)."""
 SEAT_DEG = 5.0
 SEAT_OK_DPS = 3.0
 SEAT_POINTS = 0.5
@@ -234,7 +246,7 @@ this to 0 within 2 s (0.45 deg within 0.5 s, 1.15 deg within 10 s: the soft fric
 SLAM_OK_DPS = 30.0
 """``close``: the door's closing speed on reaching :data:`SHUT_DEG` [deg/s] that keeps the whole finish; past it the finish is
 scaled by ``SLAM_OK_DPS / speed``."""
-CLOSE_OUTER_X = printer_door.GLASS_PROUD + printer_door.GLASS[0] + printer_door.HANDLE_STANDOFF + printer_door.HANDLE_R
+CLOSE_OUTER_X = printer_door.HANDLE_X + printer_door.HANDLE_R
 """``close``: the shut door's outermost point along the printer's front normal [m]: the handle's front."""
 CLOSE_CLEAR = CLOSE_OUTER_X + 0.10
 """``close``: how far out along the front normal [m, from the printer's origin] the fingertip must be to be clear: 10 cm past
@@ -797,6 +809,15 @@ class DoorFleet:
         casing_foam: bool = False,
         upeak_cap: float = 0.0,
         close: bool = False,
+        closed_deg: float = SHUT_DEG,
+        confirm_sightings: int = 0,
+        confirm_deg: float | None = None,
+        step_points: float = 0.0,
+        shut_points: float = 0.0,
+        look_points: float = 0.0,
+        press_free_n: float = DOOR_FREE_N,
+        press_points: float = 0.0,
+        press_pay_n: tuple[float, float] = PRESS_BAND_N,
     ) -> None:
         if not upeak_cap >= 0.0:
             raise ValueError(f"upeak_cap {upeak_cap} is under 0")
@@ -870,6 +891,61 @@ class DoorFleet:
         and the fingertip clear, times the slam factor (:data:`SLAM_OK_DPS`). It shares the release's second phase: ``opened`` is
         then 'the door has shut', and the tool's press on the door after it costs, a failure after it keeps half the points,
         and not clear :data:`CLOSE_MAX` after it the episode ends with no finish."""
+        if not 0.0 < closed_deg < 15.0:
+            raise ValueError(f"closed_deg {closed_deg} is outside (0, 15)")
+        if (confirm_sightings > 0 or closed_deg != SHUT_DEG) and not close:
+            raise ValueError("closed_deg and confirm_sightings need close")
+        self.closed_deg = float(closed_deg)
+        """``close``: the door at or under this angle [deg] is closed: the closing stage pays down to it, and the second phase (the
+        way out, the press on the door, the finish) starts there. :data:`SHUT_DEG` by default."""
+        self.confirm_sightings = int(confirm_sightings)
+        """``close``: the finish also waits for this many camera sightings, from separate steps, each reading the door at or under
+        :attr:`confirm_deg` and taken while the door was closed (the count starts again whenever the door is over
+        :attr:`closed_deg`); 0 is off. Counted by the free fleet, which has the cameras (``confirm_n``)."""
+        self.confirm_deg = float(closed_deg if confirm_deg is None else confirm_deg)
+        """``close``: the most a sighting may read the door's angle [deg] and count towards the finish (:attr:`closed_deg` by default)."""
+        self.confirm_n = np.zeros(num_worlds, dtype=int)
+        """``close``: the sightings counted so far towards the finish (:attr:`confirm_sightings`)."""
+        if not step_points >= 0.0:
+            raise ValueError(f"step_points {step_points} is under 0")
+        self.step_points = float(step_points)
+        """Points taken every policy step, whatever happens: a cost on time. 0 is off."""
+        if not (shut_points >= 0.0 and look_points >= 0.0):
+            raise ValueError(f"shut_points {shut_points} or look_points {look_points} is under 0")
+        if (shut_points > 0 or look_points > 0) and not close:
+            raise ValueError("shut_points and look_points need close")
+        self.shut_points = float(shut_points)
+        """``close``: points, once, for the door's closing (the sim's angle at or under :attr:`closed_deg`). 0 is off."""
+        self.look_points = float(look_points)
+        """``close``: points, the best so far, for how squarely the wrist camera faces the handle once the door has closed, counted
+        while the fingertip is out (``clear``) (:meth:`_look_aim`, the free fleet's). 0 is off."""
+        self.look_best = np.zeros(num_worlds)
+        """``close``: the best :meth:`_look_aim` since the door closed (:attr:`look_points`)."""
+        if not (0.0 <= press_free_n < DOOR_CAP_N and press_points >= 0.0):
+            raise ValueError(
+                f"press_free_n {press_free_n} is outside [0, {DOOR_CAP_N}) or press_points {press_points} under 0"
+            )
+        if press_points > 0 and not close:
+            raise ValueError("press_points needs close")
+        if press_points > 0 and not 0.0 <= press_pay_n[0] < press_pay_n[1] <= press_free_n:
+            raise ValueError(
+                f"press_pay_n {press_pay_n} must lie in [0, press_free_n {press_free_n}] with its low end first"
+            )
+        self.press_pay_n = (float(press_pay_n[0]), float(press_pay_n[1]))
+        """``close`` with ``press_points``: the press on the shut door that pays [N], low and high."""
+        self.press_free_n = float(press_free_n)
+        """After the door has opened (``close``: shut), the tool's press on it costs only past this [N]: :data:`DOOR_FREE_N`
+        by default."""
+        self.press_points = float(press_points)
+        """``close``: points for a light press on the shut door (:data:`PRESS_BAND_N`, :data:`PRESS_HOLD_STEPS`,
+        :data:`PRESS_TAU`), paid outside the force factor, at most this many an episode. 0 is off."""
+        self.press_steps = np.zeros(num_worlds, dtype=int)
+        """``close``: steps the press on the shut door has been light this episode (:attr:`press_points`)."""
+        self.pressed = np.zeros(num_worlds, dtype=bool)
+        """``close``: the light press has been held :data:`PRESS_HOLD_STEPS` steps this episode."""
+        self.finish_u_peak = np.zeros(num_worlds)
+        """With :attr:`press_points`: the wrist's peak load for the finish, :attr:`u_peak` but for the light presses after the
+        shut."""
         self.grip_comp = bool(grip_comp)
         """The 2F-85's drive feeds its finger springs' pull forward (:data:`GRIP_SPRING_TAU`) in proportion to how open it
         is commanded, so a commanded-open gripper opens fully whatever its drawn strength, as the real one does, and a
@@ -1170,7 +1246,7 @@ class DoorFleet:
         if not is_knob.any():
             raise RuntimeError("no handle cylinder geom found")
         self._is_knob = wp.array(is_knob, dtype=wp.int32, device=dev)
-        self._edge_y = float(printer_door.GLASS[1] / 2 - 0.015)
+        self._edge_y = float(printer_door.GLASS_Y1 - 0.015)
         self._mid_x = float(printer_door.GLASS_PROUD + printer_door.GLASS[0] / 2)
         self._grip_door = wp.zeros(self.n, dtype=wp.int32, device=dev)
         self._parts = wp.zeros((self.n, 4), dtype=wp.int32, device=dev)
@@ -1472,6 +1548,11 @@ class DoorFleet:
         self.release_s[worlds] = np.nan
         self.door_push_peak[worlds] = 0.0
         self.door_push_sum[worlds] = 0.0
+        self.confirm_n[worlds] = 0
+        self.look_best[worlds] = 0.0
+        self.press_steps[worlds] = 0
+        self.pressed[worlds] = False
+        self.finish_u_peak[worlds] = 0.0
         for arr in (self._ct_on, self._ct_off, self._ct_ever, self._com_n):
             a = arr.numpy()
             a[worlds] = 0
@@ -1704,7 +1785,7 @@ class DoorFleet:
                     self.door_dof,
                     self.cpw,
                     self.dpw,
-                    math.radians(SHUT_DEG),
+                    math.radians(self.closed_deg),
                     self._slam_crossed,
                     self._slam_speed,
                     self._door_close_peak,
@@ -1839,7 +1920,7 @@ class DoorFleet:
             return np.linalg.norm(p - self.handle_pos[worlds], axis=1)
         k = len(worlds)
         x = printer_door.GLASS_PROUD + printer_door.GLASS[0]
-        y = printer_door.GLASS[1] / 2
+        y = printer_door.GLASS_Y1
         z0, z1 = printer_door.GLASS_Z0, printer_door.GLASS_Z0 + printer_door.GLASS[2]
         rad = np.radians(self.door_deg[worlds])
         a = self.door_to_base(np.tile([x, y, z0], (k, 1)), rad, worlds)
@@ -1864,19 +1945,23 @@ class DoorFleet:
         """``release``: whether the gripper is open, the door still at :data:`RELEASE_DEG` or more, and the fingertip
         :data:`RELEASE_CLEAR` in front of the open door's outermost point along the front normal (height and sideways do
         not count); and the fingertip's coordinate and that threshold [m]. The door's outermost point is the hinge's
-        plus the glass's width times sin of its angle, clipped to its stop."""
+        plus its span from the hinge times sin of its angle, clipped to its stop."""
         s = self.front_s(q, worlds)
-        reach = printer_door.HINGE[0] + printer_door.GLASS[1] * np.sin(
+        reach = printer_door.HINGE[0] + printer_door.DOOR_SPAN * np.sin(
             np.radians(np.clip(door_deg, 0.0, RELEASE_STOP_DEG))
         )
         s_clear = reach + RELEASE_CLEAR
         return (closure < RELEASE_OPEN) & (door_deg >= RELEASE_DEG) & (s >= s_clear), s, s_clear
 
+    def _look_aim(self) -> np.ndarray:
+        """``look_points``: how squarely the wrist camera faces the handle, 0 to 1. The free fleet has the camera."""
+        raise NotImplementedError("look_points needs the free fleet's wrist camera")
+
     def _close_phase(self, failed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """``close``: the second phase's state for this step -- the door shut (at or under :data:`SHUT_DEG`) starts it, and it ends
         at the clear step (shut, the fingertip :data:`CLOSE_CLEAR` out along the front normal), or when it runs out of time
         (:data:`CLOSE_MAX`). Returns which worlds cleared and the seconds since the door first shut."""
-        shut = self.door_deg <= SHUT_DEG
+        shut = self.door_deg <= self.closed_deg
         s = self.front_s(self.joint_q[:, self.arm], np.arange(self.n))
         self.clear = shut & (s >= CLOSE_CLEAR)
         new = shut & ~failed & ~self.opened
@@ -1892,6 +1977,8 @@ class DoorFleet:
         self.retreat = np.where(self.opened, np.maximum(self.retreat, frac), 0.0)
         t_rel = (self.steps - self.t_open) * CTRL_DT * DECIMATION
         cleared = self.opened & self.clear & ~failed
+        if self.confirm_sightings > 0:
+            cleared &= self.confirm_n >= self.confirm_sightings
         self.release_s = np.where(cleared, t_rel, np.nan)
         self.release_late = self.opened & ~cleared & ~failed & (t_rel >= CLOSE_MAX)
         return cleared, t_rel
@@ -1933,7 +2020,7 @@ class DoorFleet:
         if self.close:  # the least angle so far; the door's closing is what is paid
             seat_dps = np.clip(self.best_door - self.door_deg, 0.0, None) / (CTRL_DT * DECIMATION)
             self.best_door = np.minimum(self.best_door, self.door_deg)
-            shut_by = np.clip((self.door0 - self.best_door) / np.maximum(self.door0 - SHUT_DEG, 1e-6), 0.0, 1.0)
+            shut_by = np.clip((self.door0 - self.best_door) / np.maximum(self.door0 - self.closed_deg, 1e-6), 0.0, 1.0)
             phi = self.approach + STAGE_TOUCH * self.touched + STAGE_SHUT * shut_by
         else:
             self.best_door = np.maximum(self.best_door, self.door_deg)
@@ -1944,6 +2031,11 @@ class DoorFleet:
             )
         if self.release or self.close:
             phi = phi + STAGE_RETREAT * self.retreat
+        if self.shut_points > 0:
+            phi = phi + self.shut_points * self.opened
+        if self.look_points > 0:
+            self.look_best = np.where(self.opened, np.maximum(self.look_best, self._look_aim() * self.clear), 0.0)
+            phi = phi + self.look_points * self.look_best
         gain = np.maximum(phi - self.phi, 0.0)
         self.phi = np.maximum(phi, self.phi)
         # This period's peak load, torque counted in newtons, the arm's press on the printer and on itself.
@@ -1952,7 +2044,17 @@ class DoorFleet:
         speed_now = 1.0 - rb * (1.0 - speed_factor(self.qd_period)) if self.speed_reward else 1.0
         points = gain * force_factor(load) * speed_now
         success = released if (self.release or self.close) else (self.door_deg >= SUCCESS_DEG) & ~failed
-        worst = np.maximum.reduce([F_LIMIT * self.u_peak, self.arm_peak, self.self_peak, self.case_peak])
+        # the light press on the shut door, this step (paid below); with press_points it does not cost the finish
+        light_on = (
+            self.close
+            & self.opened
+            & (self.door_period <= self.press_free_n)
+            & (self.un_period[:, 1] * TAU_LIMIT < PRESS_TAU)
+        )
+        light = light_on & (self.door_period >= self.press_pay_n[0]) & (self.door_period <= self.press_pay_n[1])
+        self.finish_u_peak = np.maximum(self.finish_u_peak, np.where(light_on, 0.0, self.u_period.max(1)))
+        u_finish = self.finish_u_peak if self.press_points > 0 else self.u_peak
+        worst = np.maximum.reduce([F_LIMIT * u_finish, self.arm_peak, self.self_peak, self.case_peak])
         speed_all = 1.0 - rb * (1.0 - speed_factor(self.qd_peak)) if self.speed_reward else 1.0
         late = np.maximum(1.0 - self.release_decay * np.maximum(t_rel - RELEASE_GRACE, 0.0), RELEASE_FLOOR)
         finish = STAGE_FINISH * force_factor(worst) * speed_all * late
@@ -1961,15 +2063,22 @@ class DoorFleet:
         points = points + np.where(success, finish, 0.0)
         if self.jerk_penalty:
             points = points - rb * JERK_POINTS * self.jerk_period
+        if self.step_points > 0:
+            points = points - self.step_points
         if self.release or self.close:  # after the door has opened (shut), what the tool presses on it
             per_10n = CLOSE_DOOR_POINTS if self.close else DOOR_POINTS
             charged = self.opened if self.close else was_open  # closing: the shut step's own press counts too
-            pen = np.where(
-                charged, per_10n * np.clip(self.door_period - DOOR_FREE_N, 0.0, DOOR_CAP_N - DOOR_FREE_N) / 10.0, 0.0
-            )
+            free = self.press_free_n
+            pen = np.where(charged, per_10n * np.clip(self.door_period - free, 0.0, DOOR_CAP_N - free) / 10.0, 0.0)
             points = points - pen
             self.door_push_sum += pen
             self.door_push_peak = np.maximum(self.door_push_peak, np.where(charged, self.door_period, 0.0))
+        if self.close:  # a light press on the shut door: a share of the points a step, until they are paid
+            pay = light & (self.press_steps < PRESS_HOLD_STEPS)
+            self.press_steps = self.press_steps + light
+            self.pressed = self.press_steps >= PRESS_HOLD_STEPS
+            if self.press_points > 0:
+                points = points + (self.press_points / PRESS_HOLD_STEPS) * pay
         if self.close:  # the last degrees before the shut, taken at speed
             seat = ~was_open & (self.door_deg <= SEAT_DEG)
             points = points - np.where(seat, SEAT_POINTS * np.clip(seat_dps - SEAT_OK_DPS, 0.0, None), 0.0)
@@ -2083,7 +2192,11 @@ class DoorFleet:
             "slam_dps": self.slam_dps.copy(),
             "slam_peak_dps": self.slam_peak_dps.copy(),
             "close_start": getattr(self, "start_kind", np.zeros(self.n, dtype=int)) == 4,
+            "after_start": getattr(self, "start_kind", np.zeros(self.n, dtype=int)) == 5,
             "release_timeout": self.release_late.copy(),
+            "confirm_n": self.confirm_n.copy(),
+            "look_best": self.look_best.copy(),
+            "pressed": self.pressed.copy(),
             "door_push_n": self.door_push_peak.copy(),
             "door_push_points": self.door_push_sum.copy(),
             "release_start": getattr(self, "start_kind", np.zeros(self.n, dtype=int)) == 3,

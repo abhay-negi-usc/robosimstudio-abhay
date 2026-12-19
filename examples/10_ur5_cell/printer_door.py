@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """The cell's Bambu Lab X1E and its front door: a hinged glass door held shut by a magnet.
 
-**The printer's own geometry is ur5-workspace's** (``config.py`` and
-``scene_real.xml``, measured on this printer): the 389 x 389 x 462 mm case with
-its 35 and 45 mm side walls, 90 mm back and front frame; the 224 mm AMS on top;
-the door panel 320 x 355 mm, its bottom edge 33 mm over the table, 8 mm thick
-and 4 mm proud of the frame, hinged at its left edge (looking at the door) with
-a 95 degree stop. Its frame is scene_real.xml's printer frame turned to face the
-robot: origin at the bottom-front centre (the frame's face, on the table), +x
-out of the front, +y along the front to the right looking at the door (towards
-the handle), +z up.
+**The printer's geometry is the user's SolidWorks model** (BambuSim.STEP, 2026-12-16): the case's collision boxes,
+the glass, the hinge pin and the handle, read off the STEP and given below in the printer's frame (origin on the
+table at the case's bottom-front centre, +x out of the front, +y along the front to the right looking at the door
+(towards the handle), +z up). The plate scene (:mod:`x1e_cad`, :mod:`x1e_plate`) builds this same printer and adds the
+bed and the plate. The earlier hand-measured model (a 28 mm handle on a door hinged at the glass's back edge) is gone;
+policies trained on it ran on this one zero-shot, see ``door_rl/README``.
 
 **Where it stands** is :data:`PLACEMENT`:
 
@@ -22,11 +19,9 @@ the handle), +z up.
   corner pixels are the weak link (a few pixels is centimetres along the table
   at that grazing angle).
 
-**The handle is not scene_real.xml's**: the door now carries a cyan 3D-printed
-one, a 28 mm cylinder about 50 mm tall on a foot glued to the glass by its free
-edge. The wrist camera triangulates it at (0.860, -0.328, 0.237) m in ``base``
-(302 frames, median ray miss 8.8 mm) and the frames that see the door edge-on put
-its axis 30 to 40 mm in front of the glass.
+**The handle** is the door's cyan 3D-printed one: a 32 mm cylinder 38 mm tall on a foot glued to the glass. The wrist camera
+triangulated it at (0.860, -0.328, 0.237) m in ``base`` (302 frames, median ray miss 8.8 mm) in the 2026-11-06 demos; the
+CAD axis puts it within about 1 cm of that.
 
 **How hard the door is to open** is read off the demo's Axia80, gravity-
 compensated by a fit over the free motion before contact: 4.7 to 9 N as the
@@ -95,48 +90,81 @@ def placement() -> tuple[np.ndarray, float]:
 
 # ---------------------------------------------------------------- the printer, in its own frame (see above)
 
-CASE = (0.389, 0.389, 0.462)
-"""Depth, width, height to the lid's top [m]: published 389 x 389, height measured (ur5-workspace)."""
+Box = tuple[tuple[float, float, float], tuple[float, float, float]]
 
-SIDE_WALLS = (0.035, 0.045)
-"""Hinge-side (left looking at the door) and handle-side wall thickness [m], measured."""
+CASE = (0.389, 0.389, 0.461)
+"""Depth, width, height of the case's bounding box, to the top bar [m]: what a policy's proximity features and the
+start checks treat as the case. Its collision is :data:`CASE_BOXES`."""
 
-BACK_WALL = 0.090
-"""[m], measured."""
-
-FRAME = (0.034, 0.042, 0.053, 0.073)
-"""The front frame: its depth, the side posts' width, the sill's height and the top bar's height [m]
-(scene_real.xml's pr_front_*: the opening is 305 mm wide, from 53 to 389 mm over the table)."""
+CASE_BOXES: dict[str, Box] = {
+    "wall_hinge_side": ((-0.389, -0.1945, 0.0), (0.0, -0.1925, 0.456)),
+    "wall_handle_side": ((-0.389, 0.1925, 0.0), (0.0, 0.1945, 0.456)),
+    "back": ((-0.389, -0.1945, 0.0), (-0.387, 0.1945, 0.456)),
+    "floor": ((-0.387, -0.1925, 0.009), (-0.008, 0.1925, 0.030)),
+    "sill": ((-0.008, -0.1945, 0.0), (0.0, 0.1945, 0.042)),
+    "post_hinge_side": ((-0.008, -0.1945, 0.042), (0.0, -0.161, 0.398)),
+    "post_handle_side": ((-0.008, 0.1515, 0.042), (0.0, 0.1945, 0.398)),
+    "top_bar": ((-0.050, -0.1945, 0.398), (0.0, 0.1945, 0.461)),
+    "top_bar_lip": ((-0.050, -0.1925, 0.3885), (-0.008, 0.1925, 0.398)),
+    "sill_rim": ((-0.008, -0.161, 0.042), (-0.004, 0.1515, 0.052)),
+    "top_rim": ((-0.008, -0.161, 0.388), (-0.004, 0.1515, 0.398)),
+    "lid": ((-0.386, -0.192, 0.456), (-0.050, 0.192, 0.461)),
+    "fan": ((-0.3005, -0.1925, 0.060), (-0.073, -0.1495, 0.2899)),
+    "rod_front_hinge_side": ((-0.059, -0.159, 0.026), (-0.051, -0.151, 0.310)),
+    "rod_front_handle_side": ((-0.059, 0.151, 0.030), (-0.051, 0.159, 0.314)),
+    "rod_back": ((-0.349, -0.004, 0.026), (-0.341, 0.004, 0.310)),
+    "rail_hinge_side": ((-0.3625, -0.1825, 0.354), (-0.0225, -0.1705, 0.366)),
+    "rail_handle_side": ((-0.3625, 0.1705, 0.354), (-0.0225, 0.1825, 0.366)),
+    "carriage_hinge_side": ((-0.3168, -0.1833, 0.325), (-0.2468, -0.1533, 0.395)),
+    "carriage_handle_side": ((-0.3168, 0.1533, 0.325), (-0.2468, 0.1833, 0.395)),
+    "gantry_upper": ((-0.2858, -0.1783, 0.378), (-0.2778, 0.1717, 0.386)),
+    "gantry_lower": ((-0.2858, -0.1783, 0.326), (-0.2778, 0.1717, 0.334)),
+    "toolhead": ((-0.3168, -0.0179, 0.3096), (-0.2368, 0.0421, 0.4099)),
+    "hinge_top": ((-0.009, -0.153, 0.389), (0.0109, -0.1188, 0.398)),
+    "hinge_bottom": ((-0.009, -0.153, 0.042), (0.0109, -0.1188, 0.051)),
+}
+"""The case's collision boxes from the user's SolidWorks model of this printer (BambuSim.STEP, 2026-12-16), in the
+printer's frame [m] (SW z - 194.5 -> x, SW x -> y, SW y + 14 -> z). The walls are 2 mm sheets; each box keeps the sheet's
+inner face. They cover every part of the STEP's case within 2 mm except behind the inner back panel at x = -0.31 and
+the frame's returns beside the opening, and leave out the front shelf over the bed (the plate scene's reason,
+:mod:`x1e_cad`). The opening's bottom edge is the rim's top, 52 mm over the table."""
 
 AMS = (0.2794, 0.3683, 0.224)
-"""The AMS on top: depth, width, height [m], measured."""
+"""The AMS on top: depth, width, height [m], measured. The STEP has none, so this stays the earlier model's."""
 
-GLASS = (0.008, 0.320, 0.355)
-"""The door panel's thickness, width, height [m], measured (scene_real.xml's door_glass)."""
+HINGE = (0.0047, -0.1321)
+"""The door's pin, x and y [m]: the knuckle's centre in both hinges, 30 mm in from the glass's hinge-side edge."""
 
-GLASS_Z0 = 0.033
-"""The panel's bottom edge over the table [m] (scene_real.xml)."""
+GLASS_BOX: Box = ((0.0049, -0.1618, 0.0425), (0.0082, 0.1562, 0.3975))
+"""The door's glass shut [m]: 3.3 mm thick, and not centred on the printer's middle."""
 
-GLASS_PROUD = 0.008
-"""The panel's back face in front of the frame's face [m]: scene_real.xml hinges the door 8 mm out."""
+GLASS = tuple(float(b - a) for a, b in zip(*GLASS_BOX, strict=True))
+"""The panel's thickness, width, height [m]."""
 
-HINGE = (GLASS_PROUD, -GLASS[1] / 2)
-"""The hinge axis, x and y in the printer frame [m]: the panel's back face, its left edge."""
+GLASS_PROUD = GLASS_BOX[0][0]
+"""The panel's back face in front of the frame's face [m]."""
 
-HANDLE_Y = GLASS[1] / 2 - 0.018
-"""The handle's axis along the front [m]: 18 mm in from the free edge, triangulated."""
+GLASS_Z0 = GLASS_BOX[0][2]
+"""The panel's bottom edge over the table [m]."""
 
-HANDLE_R, HANDLE_H, HANDLE_Z0 = 0.014, 0.050, 0.229
-"""The cylinder's radius, height and bottom over the table [m]; 254 mm to its middle, triangulated."""
+GLASS_Y0, GLASS_Y1 = GLASS_BOX[0][1], GLASS_BOX[1][1]
+"""The panel's hinge-side and free edges along the front [m]."""
 
-HANDLE_STANDOFF = 0.036
-"""The cylinder's axis in front of the panel's front face [m]. The wrist frames that see the door edge-on
-(28.6 and 30.8 s) put it 30 to 40 mm out; the triangulated centroid of every cyan pixel says 22, pulled
-towards the glass by the foot. In the clip a 2F-85 finger (about 20 mm thick at the pad) passes behind the
-cylinder at 22.8 to 24.5 s at 4 to 6 N without moving the door, which needs the 22 mm gap 36 leaves."""
+DOOR_SPAN = GLASS_Y1 - HINGE[1]
+"""From the hinge pin to the free edge [m]: the door's reach when it is swung out."""
+
+HANDLE_X, HANDLE_Y = 0.0509, 0.1375
+"""The handle's axis, shut [m]: in front of the frame, and along it. The STEP models the door 24 deg open; these are
+its parts turned shut about :data:`HINGE`, about 2 mm good."""
+
+HANDLE_R, HANDLE_Z0, HANDLE_H = 0.016, 0.226, 0.038
+"""The cylinder's radius, bottom over the table and height [m]; on a foot from :data:`HANDLE_FOOT_Z0` to its bottom."""
+
+HANDLE_FOOT_Z0 = 0.210
+"""The foot's bottom over the table [m]."""
 
 HANDLE_MASS = 0.03
-"""The cyan cylinder [kg], turning on its own bearing (estimated)."""
+"""The cylinder [kg], turning on its own bearing (estimated)."""
 HANDLE_SPIN_DAMPING = 1e-4
 """The handle's bearing [N m s/rad]: it turns freely, so one finger pushing across it spins it rather than
 dragging the door; squeezed between two, the pushes turn it opposite ways, cancel, and friction holds."""
@@ -160,12 +188,12 @@ it measured the door stopping at)."""
 MAGNET_FORCE = 7.0
 """The magnet's pull at the free edge when shut [N]. The door comes ajar at 33.5 to 34.5 s, when the
 fingers catch its free edge, at 4.7 to 9 N on the Axia80: 7 N of magnet and the hinge's 0.32 N m take
-8 N at the edge's 0.31 m to break."""
+8 N at the handle's 0.27 m to break."""
 
 MAGNET_REACH = 0.0015
 """The gap over which the pull falls by e [m]: a door magnet is gone by about 5 mm."""
 
-MAGNET_LEVER = GLASS[1] - 0.010
+MAGNET_LEVER = GLASS_Y1 - HINGE[1] - 0.010
 """Where the magnet sits from the hinge [m]: at the free edge."""
 
 GLASS_COLOR = (0.10, 0.09, 0.085)
@@ -174,25 +202,22 @@ AMS_COLOR = (0.80, 0.80, 0.81)
 HANDLE_COLOR = (0.30, 0.80, 0.88)
 
 
-STAGE_FORMAT = 3
+STAGE_FORMAT = 4
 """Bumped whenever write_usd writes something the dimensions above do not say (an inertia, a collider)."""
 
 
 def _params() -> dict:
     keys = (
-        "CASE",
-        "SIDE_WALLS",
-        "BACK_WALL",
-        "FRAME",
+        "CASE_BOXES",
         "AMS",
-        "GLASS",
-        "GLASS_Z0",
-        "GLASS_PROUD",
+        "HINGE",
+        "GLASS_BOX",
+        "HANDLE_X",
         "HANDLE_Y",
         "HANDLE_R",
-        "HANDLE_H",
         "HANDLE_Z0",
-        "HANDLE_STANDOFF",
+        "HANDLE_H",
+        "HANDLE_FOOT_Z0",
         "HANDLE_MASS",
         "DOOR_MASS",
         "OPEN_LIMIT_DEG",
@@ -278,56 +303,35 @@ def write_usd(path: Path | None = None) -> Path:
     case_m = _material(stage, f"{looks}/case", CASE_COLOR, 0.55, 0.3)
     glass_m = _material(stage, f"{looks}/glass", GLASS_COLOR, 0.08)
     handle_m = _material(stage, f"{looks}/handle", HANDLE_COLOR, 0.7)
-    inside_m = _material(stage, f"{looks}/inside", (0.05, 0.05, 0.055), 0.8)
-
-    d, w, h = CASE
-    gx, gw, gh = GLASS
-    wl, wr = SIDE_WALLS
-    fd, fw, sill, top = FRAME
     ams_m = _material(stage, f"{looks}/ams", AMS_COLOR, 0.5)
-    case = UsdGeom.Xform.Define(stage, "/RootNode/Geometry/case")
+    c = "/RootNode/Geometry/case"
+    case = UsdGeom.Xform.Define(stage, c)
     UsdPhysics.RigidBodyAPI.Apply(case.GetPrim())
     UsdPhysics.MassAPI.Apply(case.GetPrim()).CreateMassAttr(20.0)
-    c = "/RootNode/Geometry/case"
-    # The shell, behind the frame's face at x = 0: -y is the hinge side, +y the handle side.
-    _box(stage, f"{c}/back", (-d, -w / 2, 0), (-d + BACK_WALL, w / 2, h), case_m)
-    _box(stage, f"{c}/wall_hinge_side", (-d, -w / 2, 0), (0.0, -w / 2 + wl, h), case_m)
-    _box(stage, f"{c}/wall_handle_side", (-d, w / 2 - wr, 0), (0.0, w / 2, h), case_m)
-    _box(stage, f"{c}/lid", (-d, -w / 2, h - 0.002), (0.0, w / 2, h), case_m)
-    # The front frame round the opening.
-    _box(stage, f"{c}/post_hinge_side", (-fd, -w / 2, 0), (0.0, -w / 2 + fw, h), case_m)
-    _box(stage, f"{c}/post_handle_side", (-fd, w / 2 - fw, 0), (0.0, w / 2, h), case_m)
-    _box(stage, f"{c}/sill", (-fd, -w / 2, 0), (0.0, w / 2, sill), case_m)
-    _box(stage, f"{c}/top_bar", (-fd, -w / 2, h - top), (0.0, w / 2, h), case_m)
-    _box(stage, f"{c}/floor", (-d, -w / 2, 0), (-fd, w / 2, sill), inside_m)
-    _box(
-        stage,
-        f"{c}/chamber_back",
-        (-d + BACK_WALL, -w / 2 + wl, sill),
-        (-d + BACK_WALL + 0.004, w / 2 - wr, h - top),
-        inside_m,
-    )
-    _box(stage, f"{c}/ams", (-(d + AMS[0]) / 2, -AMS[1] / 2, h), (-(d - AMS[0]) / 2, AMS[1] / 2, h + AMS[2]), ams_m)
+    for name, (lo, hi) in CASE_BOXES.items():
+        _box(stage, f"{c}/{name}", lo, hi, case_m)
+    d, top = CASE[0], CASE_BOXES["top_bar"][1][2]
+    _box(stage, f"{c}/ams", (-(d + AMS[0]) / 2, -AMS[1] / 2, top), (-(d - AMS[0]) / 2, AMS[1] / 2, top + AMS[2]), ams_m)
 
-    door = UsdGeom.Xform.Define(stage, "/RootNode/Geometry/door")
-    prim = door.GetPrim()
+    dpath = "/RootNode/Geometry/door"
+    prim = UsdGeom.Xform.Define(stage, dpath).GetPrim()
     UsdPhysics.RigidBodyAPI.Apply(prim)
     mass = UsdPhysics.MassAPI.Apply(prim)
     mass.CreateMassAttr(DOOR_MASS)
-    x_back, x_front = GLASS_PROUD, GLASS_PROUD + gx
-    mass.CreateCenterOfMassAttr(Gf.Vec3f((x_back + x_front) / 2, 0.0, GLASS_Z0 + gh / 2))
+    (x0, y0, z0), (x1, y1, z1) = GLASS_BOX
+    gx, gw, gh = GLASS
+    mass.CreateCenterOfMassAttr(Gf.Vec3f((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2))
     # A plate's inertia about its own middle, its thickness included (MuJoCo wants A + B >= C strictly).
+    m = DOOR_MASS
     mass.CreateDiagonalInertiaAttr(
-        Gf.Vec3f(DOOR_MASS * (gw**2 + gh**2) / 12, DOOR_MASS * (gh**2 + gx**2) / 12, DOOR_MASS * (gw**2 + gx**2) / 12)
+        Gf.Vec3f(m * (gw**2 + gh**2) / 12, m * (gh**2 + gx**2) / 12, m * (gw**2 + gx**2) / 12)
     )
-    dpath = "/RootNode/Geometry/door"
-    _box(stage, f"{dpath}/glass", (x_back, -gw / 2, GLASS_Z0), (x_front, gw / 2, GLASS_Z0 + gh), glass_m)
-    hx = x_front + HANDLE_STANDOFF
+    _box(stage, f"{dpath}/glass", GLASS_BOX[0], GLASS_BOX[1], glass_m)
     _box(
         stage,
         f"{dpath}/handle_foot",
-        (x_front, HANDLE_Y - HANDLE_R, HANDLE_Z0 - 0.010),
-        (hx + HANDLE_R, HANDLE_Y + HANDLE_R, HANDLE_Z0),
+        (x1, HANDLE_Y - HANDLE_R, HANDLE_FOOT_Z0),
+        (HANDLE_X + HANDLE_R, HANDLE_Y + HANDLE_R, HANDLE_Z0),
         handle_m,
     )
     # The cylinder is a body of its own on a bearing about its axis, the foot it turns on is the door's.
@@ -336,12 +340,12 @@ def write_usd(path: Path | None = None) -> Path:
     UsdPhysics.RigidBodyAPI.Apply(hbody)
     hmass = UsdPhysics.MassAPI.Apply(hbody)
     hmass.CreateMassAttr(HANDLE_MASS)
-    hc = Gf.Vec3f(hx, HANDLE_Y, HANDLE_Z0 + HANDLE_H / 2)
+    hc = Gf.Vec3f(HANDLE_X, HANDLE_Y, HANDLE_Z0 + HANDLE_H / 2)
     hmass.CreateCenterOfMassAttr(hc)
     i_axis = HANDLE_MASS * HANDLE_R**2 / 2
     i_side = HANDLE_MASS * (3 * HANDLE_R**2 + HANDLE_H**2) / 12
     hmass.CreateDiagonalInertiaAttr(Gf.Vec3f(i_side, i_side, i_axis))
-    _cylinder(stage, f"{hpath}/handle", (hx, HANDLE_Y, HANDLE_Z0 + HANDLE_H / 2), HANDLE_R, HANDLE_H, handle_m)
+    _cylinder(stage, f"{hpath}/handle", tuple(hc), HANDLE_R, HANDLE_H, handle_m)
     spin = UsdPhysics.RevoluteJoint.Define(stage, "/RootNode/Joints/handle_spin")
     spin.CreateAxisAttr("Z")
     spin.CreateBody0Rel().SetTargets([dpath])
@@ -355,7 +359,7 @@ def write_usd(path: Path | None = None) -> Path:
     hinge.CreateUpperLimitAttr(OPEN_LIMIT_DEG)
     hinge.CreateBody0Rel().SetTargets([c])
     hinge.CreateBody1Rel().SetTargets([dpath])
-    anchor = Gf.Vec3f(HINGE[0], HINGE[1], GLASS_Z0 + gh / 2)
+    anchor = Gf.Vec3f(HINGE[0], HINGE[1], (z0 + z1) / 2)
     hinge.CreateLocalPos0Attr(anchor)
     hinge.CreateLocalPos1Attr(anchor)
     # Half a turn about x in both frames points the joint's z down: opening is then positive.
@@ -484,5 +488,4 @@ def door_point_in_base(local, door_rad: float = 0.0) -> np.ndarray:
 
 def handle_centre(door_rad: float = 0.0) -> np.ndarray:
     """The handle cylinder's middle in ``base`` [m]."""
-    x = GLASS_PROUD + GLASS[0] + HANDLE_STANDOFF
-    return door_point_in_base((x, HANDLE_Y, HANDLE_Z0 + HANDLE_H / 2), door_rad)
+    return door_point_in_base((HANDLE_X, HANDLE_Y, HANDLE_Z0 + HANDLE_H / 2), door_rad)
