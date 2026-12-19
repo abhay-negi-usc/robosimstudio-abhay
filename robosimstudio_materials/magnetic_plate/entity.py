@@ -1,41 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 """``rss.magnetic_plate``: a flexible magnetic build plate on its bed, gripped by whatever the scene brings.
 
-The plate is a **proxy body** ``P`` of the sheet's own mass: a free box the size of the plate that collides with
-everything built after it (grippers, arms) and with nothing built before it (the bed), except the bodies named as
-its ``fingers``. ``P`` is the plate's rigid frame; the bending lives in
-:mod:`~robosimstudio_materials.magnetic_plate.fe`, in ``P``'s frame, and reaches the rest of the scene through
-``P``.
+The plate is its mesh (:mod:`~robosimstudio_materials.magnetic_plate.shell`): every node a free point mass at the
+steel's real mass, in the frame ``B`` the plate was built in (a body welded to the world there; it has no shape and no
+motion). There is no rigid body for the plate, no weld to the fingers, no seat spring and no mode machine. The
+mesh's own dynamics give its rigid motion, its bending, the magnet's hold, the grip's stick and slip and the loads
+on the arm.
 
-A grip is a **weld**: one MuJoCo weld row from each finger to ``P``, built switched off and switched on in one world
-when that world's pads pinch the plate, with the pose ``P`` has in the finger's frame then. The pads' contacts still
-squeeze ``P``; the weld holds it against turning in the pinch, which a contact pinch on a 0.26 kg body cannot (its
-stiffness is the body's mass over the substep squared, 17 N m/rad about the edge where the elements ask for up to
-0.8 N m). What the weld may carry is what the pinch's friction can: the grip force ``F`` (the normal force on the face
-the welded finger does not touch) times the pad's depth about the edge, times its width about the other in-plane
-axis, ``2 mu F r`` in twist and ``2 mu F`` in the plane. Past that the weld's pose error on that axis is scaled back to
-the capacity every substep, so the plate turns or slides in the pads with the capacity resisting it.
+The fingers are the bodies named in ``fingers`` (two, the pads of a gripper). Between their faces the sheet is held by
+the shell's clamp (``pad_stiffness`` over ``pad_foam_thickness``, then ``clamp_stiffness``; ``grip_stiffness`` for the
+give behind it): the faces' normal force is MuJoCo's, shared over the lip's covered area by a face that pushes and
+never pulls, between a *shim* (a thin box the plate puts on the first finger, as wide as what the sheet overlaps of
+the faces and as thick as the sheet: the only shape of the plate's in MuJoCo, which carries no mass and does not move
+on its own) and the second finger, and the clamp's reaction goes back onto both fingers as a force and torque. Every
+other shape near the sheet is touched by points on its cells, in the shell
+(:data:`~robosimstudio_materials.magnetic_plate.shell.OBSTACLE_STRIDE`): the fixed shapes built before the plate that
+it stands on or against are the bed, and the shell's bed plane stands for them; the fingers' faces press it through
+their pads' give (``pad_stiffness``) wherever the pair does not hold it; every other shape built after the plate
+presses it stiffly. Each shape's body takes the opposite, at its centre of mass. The rest of the arm, built before the
+plate, is not touched.
 
-Each world is in one of five modes (:mod:`~robosimstudio_materials.magnetic_plate.modes`):
+Every physics step: the pair's frame, speed and grip force are read from the fingers, the shapes near the plate are
+staged in ``B``, the shell steps (its launch is the whole of the plate's cost), and its wrench goes onto the fingers
+and the shapes' reactions onto their bodies. The grip force is read after the solve, from the shim's contact with
+the second finger, and used by the next step.
 
-* ``SEATED``: a six-degree-of-freedom spring holds ``P`` where it was built, the finite elements idle.
-* ``GRIPPED``: welded. The contact patch (found from the contacts, in ``P``'s frame) holds the nodes it covers, the
-  bed becomes a plane in ``P``'s frame (starting where the seat's spring left ``P`` and settling onto the bed in
-  ``ENTRY_TIME``), and the finite elements' normal force and torque go onto ``P``. ``P``'s own
-  weight is cancelled (the elements carry the plate's). In the plane, the attached nodes hold ``P`` by a stick spring
-  that lets go at mu times their load on the bed.
-* ``CARRIED``: welded with nothing on the bed for ``carry_steps``: the elements idle and ``P`` is a rigid body of
-  the sheet's mass on the weld, kept above the bed's plane by a spring on its four corners.
-* ``DROPPED``: the pinch was lost with nothing attached. ``P`` falls; terminal until a reset.
-* ``FAULT``: the world's elements or ``P`` went non-finite. Nothing more goes onto ``P`` and the elements idle, so the
-  other worlds step on; terminal until that world is reset. ``readings()["faults"]`` counts the times per world.
-
-A world whose plate slopes more than ``slope_limit`` in ``P``'s frame is past what a small-slope plate describes: it is
-carried rigidly from then on, and ``readings()["beyond_model"]`` says so until a reset, for the caller to end the
-episode.
-
-The contacts and the weld's force are read after every substep's solve, on the device, so a captured graph runs the
-whole thing.
+The plate stands flat in ``B``'s plane, ``B``'s z up: it is welded where the spec puts it, whose rotation may only
+turn it about the vertical. ``readings()["phase"]`` says where the sheet is, from its nodes: on the bed, held by the
+pads on the bed, carried, or off the bed and not held.
 """
 
 from __future__ import annotations
@@ -52,52 +44,104 @@ from robosimstudio.scene.registry import register_entity
 from robosimstudio.specs import ObjectSpec, Vec3
 from robosimstudio.specs.asset import ShapeSpec
 from robosimstudio.specs.params import REBUILD, RECAPTURE, ui
-from robosimstudio_materials.magnetic_plate import fe as FE
-from robosimstudio_materials.magnetic_plate.modes import CARRIED, DROPPED, FAULT, GRIPPED, SEATED, next_mode
+from robosimstudio_materials.magnetic_plate import shell as SH
+from robosimstudio_materials.magnetic_plate.grid import plate_grid
 from robosimstudio_materials.magnetic_plate.spec import MagnetSpec, PlateSpec
 
-__all__ = ["EntityMagneticPlate", "MagneticPlateRef", "MagneticPlateSpec", "magnetic_plate"]
+__all__ = ["EntityMagneticPlate", "MagneticPlateRef", "MagneticPlateSpec", "PadFace", "magnetic_plate"]
 
-GRAVITY = 9.81
+ON_BED, HELD_ON_BED, CARRIED, FREE = 0, 1, 2, 3
+"""``readings()["phase"]``: the sheet lies on the bed and is not held; it is held with some of it still on the bed; held
+with none of it on the bed; not held and off the bed."""
+
+STAGE_MARGIN = 0.01
+"""How near the plate's box a shape must come to be staged for a physics step [m]: what the sheet and the shape may
+close in a step, with room to spare."""
+
+BED_REACH = 2.0e-3
+"""How far from the plate's outline, and over its top, a fixed shape built before it is part of the bed [m]: the shell's
+bed plane stands in for it."""
+
+MIN_ATTACHED = 1.0e-4
+"""The area on the bed [m^2] under which the sheet counts as off it."""
+
+GATE_ALWAYS, GATE_FINGER = 0, 1
+"""A candidate shape: pressed by the sheet's points at its own stiffness, or a finger's face, at the pads' give."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class PadFace:
+    """A finger's face, in the finger body's frame: where its middle is, which way the other finger lies, the way its
+    length runs (toward the pinched edge's inside: the bite direction) and half its sides.
+
+    The default is the 2F-85's 3D-printed casing (36 mm across, 44.5 mm toward the tip), whose -y faces the other finger.
+    """
+
+    centre: Vec3 = (0.0, -0.0081, 0.02225)
+    normal: Vec3 = (0.0, -1.0, 0.0)
+    along: Vec3 = (0.0, 0.0, 1.0)
+    half: tuple[float, float] = (0.02225, 0.018)
 
 
 @dataclass(frozen=True, kw_only=True)
 class MagneticPlateSpec(ObjectSpec):
-    """A magnetic build plate: the proxy body's ObjectSpec plus the plate, its magnet and how it is held.
+    """A magnetic build plate: the plate, its magnet and how the fingers hold it.
 
     Attributes:
-        plate: The plate's size and material, and the finite elements' numerics.
+        plate: The plate's size and material.
         magnet: The bed's magnet.
-        seat_stiffness: Spring that holds a seated proxy body in place [N/m]; softened to what the substep allows.
-        seat_damping_ratio: Its damping ratio.
-        entry_steps: Substeps a two-sided pinch must last to grip the plate.
-        release_steps: Substeps without a pinch before a gripped plate is let go.
-        reseat_fraction: Share of the footprint that must still lie on the bed for a let-go plate to snap back
-            rather than fall.
-        friction_arm: Lever with which a yaw of the plate on the bed is resisted [m]: the torque it can take is
-            mu times the bed load times this.
-        fingers: Labels (the last path segment) of the bodies that can grip the plate. Each gets a weld row to the
-            plate, its shapes touch the plate even when it was built before it, and not each other.
-        grip_threshold: Normal force on the face the welded finger does not touch below which the pinch counts as
-            open [N].
-        carry_steps: Substeps with none of the plate on the bed before a gripped plate is carried rigidly.
-        slope_limit: Largest slope of the plate in its body's frame that the small-slope elements describe.
+        fingers: Labels (the last path segment) of the two bodies that pinch the plate. The first carries the shim.
+        pad_face: The fingers' faces (both alike, in each finger's frame).
+        grip_stiffness: The give of the fingers and pads between the wrist and the stuck sheet along the faces' length
+            (across the pinch line, for a grip on an edge) [N/m]: the springs that hold the sheet's anchors in the
+            pair's frame. On the X1E's recorded peels the in-plane force at the Axia80 answered the pinch's travel at
+            0.7-8 Hz with 15-29 kN/m along the fingers. The stiffness times the shell's slow step is bounded
+            (:data:`~robosimstudio_materials.magnetic_plate.shell.MAX_GRIP_STIFFNESS_TIME`).
+        grip_stiffness_along: The same give along the pinch line, across the faces' length [N/m]: 2-6 kN/m on the X1E's
+            recorded peels.
+        grip_damping_ratio: The pair's damper on the held patch, as a share of its critical.
+        clamp_stiffness: The rigid core behind a pad's foam, pressure per depth once the foam is bottomed out [N/m^3]:
+            as stiff as the shell's fast step is stable with (:data:`~robosimstudio_materials.magnetic_plate.shell.MAX_CLAMP_OMEGA_DT`).
+            Each face presses the sheet and neither pulls, with the grip force on average, so a bite carries a moment
+            of at most about the grip force times its length.
+        grip_threshold: The grip force under which the pair does not hold [N].
+        pad_stiffness: The foam on the fingers' casing faces, pressure per depth [Pa/m] over its first ``pad_foam_thickness``
+            of compression, in the pair's hold and outside it; past that the rigid core takes the load. 2.5e7 is a flat
+            20 N press sinking 0.5 mm into the X1E cell's 36 x 44.5 mm casing faces (``door_rl/calibrate_foam.py``). The
+            model's casings are the cores: build the scene with rigid casings (not the ``foam`` casing's own slabs), or
+            the foam is counted twice.
+        pad_foam_thickness: The foam's thickness [m] on the casing's inside, tip, top and bottom faces: 0.5 to 1 mm.
+        bed_stiffness: The bed's and every other rigid shape's pressure per depth [Pa/m]: stiff, and soft enough that its
+            force on a node of the mesh is stable at the shell's slow step.
+        bed_friction: Coulomb friction between the sheet and the bed [1], node by node on the bed's reaction there (the magnet's
+            pull and the sheet's weight): a bristle spring to an anchor that is dragged past the limit.
     """
 
     plate: PlateSpec = field(default_factory=PlateSpec, metadata=ui(tier=REBUILD, group="sheet"))
     magnet: MagnetSpec = field(default_factory=MagnetSpec, metadata=ui(tier=REBUILD, group="magnet"))
-    seat_stiffness: float = field(
-        default=2.0e4, metadata=ui(tier=RECAPTURE, unit="N/m", log=True, range=(1.0e2, 1.0e6), group="seat")
-    )
-    seat_damping_ratio: float = field(default=1.0, metadata=ui(tier=RECAPTURE, range=(0.1, 3.0), group="seat"))
-    entry_steps: int = field(default=5, metadata=ui(tier=REBUILD, range=(1, 100), group="grip"))
-    release_steps: int = field(default=10, metadata=ui(tier=REBUILD, range=(1, 200), group="grip"))
-    reseat_fraction: float = field(default=0.01, metadata=ui(tier=REBUILD, range=(0.0, 1.0), group="grip"))
-    friction_arm: float = field(default=0.06, metadata=ui(tier=RECAPTURE, unit="m", range=(0.005, 0.2), group="grip"))
     fingers: tuple[str, ...] = field(default=(), metadata=ui(tier=REBUILD, group="grip"))
+    pad_face: PadFace = field(default_factory=PadFace, metadata=ui(tier=REBUILD, group="grip"))
+    grip_stiffness: float = field(
+        default=2.0e4, metadata=ui(tier=REBUILD, unit="N/m", log=True, range=(1.0e2, 1.0e5), group="grip")
+    )
+    grip_stiffness_along: float = field(
+        default=5.0e3, metadata=ui(tier=REBUILD, unit="N/m", log=True, range=(1.0e2, 1.0e5), group="grip")
+    )
+    grip_damping_ratio: float = field(default=0.7, metadata=ui(tier=REBUILD, range=(0.0, 2.0), group="grip"))
+    clamp_stiffness: float = field(
+        default=4.0e11, metadata=ui(tier=REBUILD, unit="N/m^3", log=True, range=(1.0e9, 5.0e11), group="grip")
+    )
     grip_threshold: float = field(default=5.0, metadata=ui(tier=REBUILD, unit="N", range=(0.5, 100.0), group="grip"))
-    carry_steps: int = field(default=50, metadata=ui(tier=REBUILD, range=(1, 1000), group="grip"))
-    slope_limit: float = field(default=0.35, metadata=ui(tier=REBUILD, range=(0.05, 1.0), group="grip"))
+    pad_stiffness: float = field(
+        default=2.5e7, metadata=ui(tier=RECAPTURE, unit="Pa/m", log=True, range=(1.0e5, 1.0e10), group="grip")
+    )
+    pad_foam_thickness: float = field(
+        default=0.75e-3, metadata=ui(tier=REBUILD, unit="m", range=(0.0, 5.0e-3), group="grip")
+    )
+    bed_stiffness: float = field(
+        default=2.0e9, metadata=ui(tier=REBUILD, unit="Pa/m", log=True, range=(1.0e6, 1.0e10), group="sheet")
+    )
+    bed_friction: float = field(default=0.35, metadata=ui(tier=REBUILD, range=(0.0, 2.0), group="sheet"))
 
 
 def magnetic_plate(
@@ -112,23 +156,28 @@ def magnetic_plate(
 
     Args:
         name: Key in handles.
-        at: The plate's centre in the work-surface frame, on the bed. The bed's top is taken to be here.
+        at: The plate's centre in the work-surface frame, on the bed, as the plate's mid-plane stands when it rests:
+            half its contact thickness over the bed's top. The frame's rotation may only turn it about the vertical.
         plate: The plate. ``None`` is the placeholder X1E sheet (257 x 257 x 0.5 mm steel).
         magnet: The magnet. ``None`` is the placeholder (10 kPa, 0.30 mm).
-        **kwargs: Any other :class:`MagneticPlateSpec` field; ``fingers`` names the bodies that grip it and
-            ``friction`` is its contact friction with them.
+        **kwargs: Any other :class:`MagneticPlateSpec` field; ``fingers`` names the bodies that pinch it and
+            ``friction`` is the sheet's friction with the shapes it touches.
     """
     plate = plate or PlateSpec()
     magnet = magnet or MagnetSpec()
-    half = (0.5 * plate.side, 0.5 * plate.side, 0.5 * plate.thickness)
-    mass = plate.side**2 * plate.thickness * plate.density
+    rects = plate.rectangles
+    lo_x, hi_x = min(r[0] for r in rects), max(r[1] for r in rects)
+    lo_y, hi_y = min(r[2] for r in rects), max(r[3] for r in rects)
+    half = (0.5 * (hi_x - lo_x), 0.5 * (hi_y - lo_y), 0.5 * plate.contact_thickness)
     kwargs.setdefault("color", (0.55, 0.57, 0.6))
+    kwargs.setdefault("obb_grasp", False)  # the plate has no shape for a grasp box to fit
     kwargs.setdefault("contact_gap", 2.0e-4)  # the plate is 0.5 mm thick: a builder-default 2 mm gap would swallow it
     return MagneticPlateSpec(
         name=name,
         shape=ShapeSpec(kind="box", half_extents=half),
         pose=at,
-        mass=mass,
+        mass=plate.mass,
+        static=True,
         entity="magnetic_plate",
         plate=plate,
         magnet=magnet,
@@ -139,541 +188,465 @@ def magnetic_plate(
 # =============================================================================
 # Kernels
 # =============================================================================
-# One thread a world unless it says otherwise. ``bpw`` is the bodies a world holds, so world w's copy of the
-# template body ``b`` is ``b + w * bpw``.
-
-TOUCH_FORCE = 0.5
-"""A contact pushing with at least this force [N] counts as touching. Not a distance: the narrow phase reports
-contacts a couple of millimetres before the faces meet, and those push with nothing."""
-
-MAX_FINGERS = 4
-"""The most fingers a plate keeps a weld row for."""
-
-ENTRY_TIME = 0.05
-"""How fast the elements' bed reaches the true bed after a grip starts [s], as a time constant. The seated plate stands
-on its seat's spring, which the first finger to close presses in or lifts by up to a millimetre; the elements start
-flat, so the bed starts where that left the plate and closes the gap at this pace. Started on the true bed, half a
-millimetre of it put 1000 N on the plate in one step, threw it off the pads and could take the elements non-finite."""
-
-EQUALITY = wp.constant(0)
-"""MuJoCo's constraint type of an equality row (``mjCNSTR_EQUALITY``)."""
-
-vec11 = wp.types.vector(length=11, dtype=float)
+# One thread a world unless it says otherwise. ``bpw`` is the bodies a world holds, so world w's copy of the template
+# body ``b`` is ``b + w * bpw``.
 
 
 @wp.kernel
-def _scan_begin(
-    counts: wp.array2d[int], box: wp.array2d[float], face_n: wp.array2d[float], finger_n: wp.array2d[float]
-):
-    w = wp.tid()
-    counts[w, 0] = 0
-    counts[w, 1] = 0
-    box[w, 0] = 1.0e9
-    box[w, 1] = -1.0e9
-    box[w, 2] = 1.0e9
-    box[w, 3] = -1.0e9
-    face_n[w, 0] = 0.0
-    face_n[w, 1] = 0.0
-    for k in range(MAX_FINGERS):
-        finger_n[w, k] = 0.0
-
-
-@wp.kernel
-def _scan(
-    nacon: wp.array[int],
-    geom: wp.array[wp.vec2i],
-    worldid: wp.array[int],
-    pos: wp.array[wp.vec3],
-    frame: wp.array[wp.mat33],
-    force: wp.array[wp.spatial_vector],
-    is_p: wp.array[int],
-    geom_finger: wp.array[int],
+def _pair(
     body_q: wp.array[wp.transform],
-    body: int,
+    plate: int,
     bpw: int,
-    counts: wp.array2d[int],
-    box: wp.array2d[float],
-    face_n: wp.array2d[float],
-    finger_n: wp.array2d[float],
-):
-    # One thread a contact. MuJoCo's normal points from the pair's first geom to its second. Face 0 is P's +z face.
-    i = wp.tid()
-    if i >= nacon[0]:
-        return
-    g = geom[i]
-    a = is_p[g[0]]
-    b = is_p[g[1]]
-    sv = force[i]
-    f = wp.vec3(sv[0], sv[1], sv[2])
-    if a == b or wp.length(f) < TOUCH_FORCE:
-        return
-    w = worldid[i]
-    tf = body_q[body + w * bpw]
-    q = wp.transform_get_rotation(tf)
-    n = frame[i][0]
-    other = g[1]
-    if a == 0:
-        n = -n  # now it points out of P
-        other = g[0]
-    normal = wp.abs(wp.dot(f, n))
-    face = 1
-    if wp.dot(n, wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))) > 0.0:
-        face = 0
-    wp.atomic_add(counts, w, face, 1)
-    wp.atomic_add(face_n, w, face, normal)
-    k = geom_finger[other]
-    if k >= 0:
-        wp.atomic_add(finger_n, w, k, normal)
-    local = wp.quat_rotate_inv(q, pos[i] - wp.transform_get_translation(tf))
-    wp.atomic_min(box, w, 0, local[0])
-    wp.atomic_max(box, w, 1, local[0])
-    wp.atomic_min(box, w, 2, local[1])
-    wp.atomic_max(box, w, 3, local[1])
-
-
-@wp.kernel
-def _weld_read(
-    nefc: wp.array[int],
-    efc_type: wp.array2d[int],
-    efc_id: wp.array2d[int],
-    efc_force: wp.array2d[float],
-    rows: wp.array[int],
-    weld_on: wp.array[int],
-    eq_data: wp.array2d[vec11],
-    body_q: wp.array[wp.transform],
-    body: int,
-    bpw: int,
-    weld: wp.array2d[float],
-):
-    # The weld's force and torque on P about its anchor, and the anchor, in world axes, from its six solver rows. The
-    # rows are the Jacobian of finger minus P: the translational ones at the anchor, the rotational ones half the
-    # angular velocity in P's frame.
-    w = wp.tid()
-    for c in range(9):
-        weld[w, c] = 0.0
-    k = weld_on[w]
-    if k < 0:
-        return
-    eq = rows[k]
-    j0 = int(-1)
-    for j in range(wp.min(nefc[w], efc_type.shape[1] - 5)):
-        if j0 < 0 and efc_type[w, j] == EQUALITY and efc_id[w, j] == eq:
-            j0 = j
-    if j0 < 0:
-        return
-    tf = body_q[body + w * bpw]
-    q = wp.transform_get_rotation(tf)
-    d = eq_data[w, eq]
-    f = -wp.vec3(efc_force[w, j0], efc_force[w, j0 + 1], efc_force[w, j0 + 2])
-    t = wp.quat_rotate(q, -0.5 * wp.vec3(efc_force[w, j0 + 3], efc_force[w, j0 + 4], efc_force[w, j0 + 5]))
-    a = wp.transform_point(tf, wp.vec3(d[0], d[1], d[2]))
-    for c in range(3):
-        weld[w, c] = f[c]
-        weld[w, 3 + c] = t[c]
-        weld[w, 6 + c] = a[c]
-
-
-@wp.func
-def _weld_pose(
-    body_q: wp.array[wp.transform], b: int, fb: int, anchor: wp.vec3, eq_data: wp.array2d[vec11], w: int, eq: int
-):
-    # The weld row's data for P where it stands now in the finger's frame, held at ``anchor`` (P's frame).
-    tp = body_q[b]
-    tf = body_q[fb]
-    qf = wp.transform_get_rotation(tf)
-    rel = wp.quat_inverse(qf) * wp.transform_get_rotation(tp)
-    c = wp.quat_rotate_inv(qf, wp.transform_point(tp, anchor) - wp.transform_get_translation(tf))
-    d = eq_data[w, eq]
-    d[0] = anchor[0]
-    d[1] = anchor[1]
-    d[2] = anchor[2]
-    d[3] = c[0]
-    d[4] = c[1]
-    d[5] = c[2]
-    d[6] = rel[3]  # MuJoCo's quaternions are w first
-    d[7] = rel[0]
-    d[8] = rel[1]
-    d[9] = rel[2]
-    d[10] = 1.0
-    eq_data[w, eq] = d
-
-
-@wp.kernel
-def _modes(
-    counts: wp.array2d[int],
-    box: wp.array2d[float],
-    face_n: wp.array2d[float],
-    finger_n: wp.array2d[float],
-    out: wp.array2d[float],
-    mode: wp.array[int],
-    runs: wp.array2d[int],
-    fresh: wp.array[int],
-    patch: wp.array2d[float],
-    weld_on: wp.array[int],
-    weld_face: wp.array[int],
+    fa: int,
+    fb: int,
+    face_c: wp.vec3,
+    face_n: wp.vec3,
+    face_e1: wp.vec3,
+    face_e2: wp.vec3,
+    half1: float,
+    half2: float,
+    slack: float,
     grip: wp.array[float],
-    beyond: wp.array[int],
-    body_q: wp.array[wp.transform],
-    body: int,
-    bpw: int,
-    finger_body: wp.array[int],
-    rows: wp.array[int],
-    eq_data: wp.array2d[vec11],
-    nfingers: int,
-    threshold: float,
-    slope_limit: float,
-    entry_steps: int,
-    release_steps: int,
-    carry_steps: int,
-    min_attached: float,
+    fmu: float,
+    nmin: float,
+    dt: float,
+    first: wp.array[int],
+    hist: wp.array2d[float],
+    pair: wp.array[float],
 ):
+    # the pad pair's frame in B (centre midway between the faces, normal from the first finger toward the second, e1 along
+    # the faces' length), its speed and spin from the last step's, and what it holds (the grip force the last solve read)
     w = wp.tid()
-    old = mode[w]
-    # The grip force: the face the welded finger does not touch carries the whole pinch; before the weld, the weaker face.
-    s = weld_face[w]
-    fn = wp.min(face_n[w, 0], face_n[w, 1])
-    touched = counts[w, 0] > 0 and counts[w, 1] > 0
-    if weld_on[w] >= 0:
-        fn = face_n[w, 1 - s]
-        touched = counts[w, 1 - s] > 0
-    grip[w] = fn
-    pinched = int(0)
-    if touched and fn >= threshold:
-        pinched = 1
-    new, pinch_run, free_run, bare_run = next_mode(
-        old, runs[w, 0], runs[w, 1], runs[w, 2], pinched, out[w, FE.OUT_ATTACHED], entry_steps, release_steps,
-        carry_steps, min_attached,
-    )  # fmt: skip
-    runs[w, 0] = pinch_run
-    runs[w, 1] = free_run
-    runs[w, 2] = bare_run
-    mode[w] = new
-    fresh[w] = 0
-    if new == GRIPPED and out[w, FE.OUT_SLOPE] > slope_limit:
-        # past what a small-slope plate describes its elements would not stay finite: the sheet goes rigid
-        beyond[w] = 1
-        new = CARRIED
-        mode[w] = new
-    if old == SEATED and new == GRIPPED:
-        fresh[w] = 1
-        for c in range(4):
-            patch[w, c] = box[w, c]
-        best = int(-1)
-        most = float(0.0)
-        for k in range(nfingers):
-            if finger_n[w, k] > most:
-                most = finger_n[w, k]
-                best = k
-        if best >= 0:
-            b = body + w * bpw
-            fb = finger_body[best] + w * bpw
-            # the face the finger presses on: the side of P its body stands on
-            rel = wp.quat_rotate_inv(
-                wp.transform_get_rotation(body_q[b]),
-                wp.transform_get_translation(body_q[fb]) - wp.transform_get_translation(body_q[b]),
-            )
-            weld_face[w] = 1
-            if rel[2] > 0.0:
-                weld_face[w] = 0
-            centre = wp.vec3(0.5 * (box[w, 0] + box[w, 1]), 0.5 * (box[w, 2] + box[w, 3]), 0.0)
-            _weld_pose(body_q, b, fb, centre, eq_data, w, rows[best])
-        weld_on[w] = best
-    if new != GRIPPED and new != CARRIED:
-        weld_on[w] = -1
-
-
-@wp.func
-def _rotvec(q: wp.quat):
-    v = wp.vec3(q[0], q[1], q[2])
-    s = wp.length(v)
-    if s < 1.0e-9:
-        return v * 2.0
-    a = 2.0 * wp.atan2(s, q[3])
-    if a > wp.pi:
-        a -= 2.0 * wp.pi
-    return v * (a / s)
-
-
-@wp.func
-def _quat_of(r: wp.vec3):
-    a = wp.length(r)
-    if a < 1.0e-9:
-        return wp.quat(0.5 * r[0], 0.5 * r[1], 0.5 * r[2], 1.0)
-    return wp.quat_from_axis_angle(r / a, a)
-
-
-@wp.kernel
-def _slip(
-    mode: wp.array[int],
-    fresh: wp.array[int],
-    weld_on: wp.array[int],
-    weld: wp.array2d[float],
-    grip: wp.array[float],
-    patch: wp.array2d[float],
-    mu: wp.array[float],
-    body_q: wp.array[wp.transform],
-    body: int,
-    bpw: int,
-    finger_body: wp.array[int],
-    rows: wp.array[int],
-    eq_data: wp.array2d[vec11],
-    slipping: wp.array[int],
-    slips: wp.array[int],
-):
-    # Past what the pinch's friction holds, the weld's pose error on that axis is scaled back to the capacity: the
-    # plate creeps in the pads by the excess, resisted by the capacity.
-    w = wp.tid()
-    k = weld_on[w]
-    m = mode[w]
-    if k < 0 or fresh[w] == 1 or (m != GRIPPED and m != CARRIED):
-        slipping[w] = 0
-        return
-    F = grip[w]
-    lx = wp.max(patch[w, 1] - patch[w, 0], 0.0)
-    ly = wp.max(patch[w, 3] - patch[w, 2], 0.0)
-    cap = wp.vec3(F * ly, F * lx, 2.0 * mu[k] * F * 0.26 * wp.sqrt(lx * lx + ly * ly))
-    cap_f = 2.0 * mu[k] * F
-    qp = wp.transform_get_rotation(body_q[body + w * bpw])
-    tq = wp.quat_rotate_inv(qp, wp.vec3(weld[w, 3], weld[w, 4], weld[w, 5]))
-    fp = wp.quat_rotate_inv(qp, wp.vec3(weld[w, 0], weld[w, 1], weld[w, 2]))
-    fxy = wp.sqrt(fp[0] * fp[0] + fp[1] * fp[1])
-    over = int(0)
-    for c in range(3):
-        if wp.abs(tq[c]) > cap[c]:
-            over = 1
-    if fxy > cap_f:
-        over = 1
-    if over == 1:
-        eq = rows[k]
-        b = body + w * bpw
-        fb = finger_body[k] + w * bpw
-        tp = body_q[b]
-        tf = body_q[fb]
-        qf = wp.transform_get_rotation(tf)
-        d = eq_data[w, eq]
-        rel = wp.quat(d[7], d[8], d[9], d[6])
-        err = _rotvec(wp.quat_inverse(qf * rel) * qp)
-        for c in range(3):
-            if wp.abs(tq[c]) > cap[c]:
-                err[c] = err[c] * cap[c] / wp.abs(tq[c])
-        rel = wp.quat_inverse(qf) * qp * wp.quat_inverse(_quat_of(err))
-        anchor = wp.vec3(d[0], d[1], d[2])
-        at = wp.transform_point(tp, anchor)
-        dp = wp.quat_rotate_inv(qp, at - wp.transform_point(tf, wp.vec3(d[3], d[4], d[5])))
-        if fxy > cap_f:
-            dp = wp.vec3(dp[0] * cap_f / fxy, dp[1] * cap_f / fxy, dp[2])
-        c3 = wp.quat_rotate_inv(qf, at - wp.quat_rotate(qp, dp) - wp.transform_get_translation(tf))
-        d[3] = c3[0]
-        d[4] = c3[1]
-        d[5] = c3[2]
-        d[6] = rel[3]
-        d[7] = rel[0]
-        d[8] = rel[1]
-        d[9] = rel[2]
-        eq_data[w, eq] = d
-        if slipping[w] == 0:
-            slips[w] = slips[w] + 1
-    slipping[w] = over
-
-
-@wp.kernel
-def _weld_sync(mode: wp.array[int], weld_on: wp.array[int], rows: wp.array[int], eq_active: wp.array2d[bool]):
-    # One world's rows: the welded finger's on while the plate is gripped or carried, every other off.
-    w, k = wp.tid()
-    m = mode[w]
-    if m != GRIPPED and m != CARRIED:
-        weld_on[w] = -1
-    eq_active[w, rows[k]] = weld_on[w] == k
-
-
-@wp.kernel
-def _patch(
-    fresh: wp.array[int],
-    patch: wp.array2d[float],
-    hold: wp.array3d[float],
-    side: float,
-    spacing: float,
-):
-    # The nodes the contact patch covers, snapped as :func:`~robosimstudio_materials.magnetic_plate.fe.patch_mask`.
-    w, j, i = wp.tid()
-    if fresh[w] == 0:
-        return
-    cx = 0.5 * (patch[w, 0] + patch[w, 1])
-    cy = 0.5 * (patch[w, 2] + patch[w, 3])
-    kx = wp.max(1, int(wp.floor((patch[w, 1] - patch[w, 0]) / spacing + 0.5)))
-    ky = wp.max(1, int(wp.floor((patch[w, 3] - patch[w, 2]) / spacing + 0.5)))
-    i0 = int(wp.floor((cx + 0.5 * side) / spacing - 0.5 * float(kx) + 0.5))
-    j0 = int(wp.floor((cy + 0.5 * side) / spacing - 0.5 * float(ky) + 0.5))
-    if i >= i0 and i <= i0 + kx and j >= j0 and j <= j0 + ky:
-        hold[w, j, i] = 1.0
-
-
-@wp.kernel
-def _pose(
-    body_q: wp.array[wp.transform],
-    body: int,
-    bpw: int,
-    seat: wp.array2d[float],
-    mode: wp.array[int],
-    fresh: wp.array[int],
-    bed: wp.array2d[float],
-    bed_prev: wp.array2d[float],
-    entry: wp.array2d[float],
-    decay: float,
-    wpar: wp.array2d[float],
-):
-    # The bed in P's frame: the horizontal plane at the seat's height, z_world = seat_z, offset by what is left of
-    # the plate's offset from it when the grip started (ENTRY_TIME).
-    w = wp.tid()
-    tf = body_q[body + w * bpw]
-    q = wp.transform_get_rotation(tf)
-    rx = wp.quat_rotate(q, wp.vec3(1.0, 0.0, 0.0))
-    ry = wp.quat_rotate(q, wp.vec3(0.0, 1.0, 0.0))
-    rz = wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))
-    c = wp.max(rz[2], 0.2)
-    true_bed = wp.vec3((seat[w, 2] - wp.transform_get_translation(tf)[2]) / c, -rx[2] / c, -ry[2] / c)
+    inv = wp.transform_inverse(body_q[plate + w * bpw])
+    ta = inv * body_q[fa + w * bpw]
+    tb = inv * body_q[fb + w * bpw]
+    n = wp.quat_rotate(wp.transform_get_rotation(ta), face_n)
+    e1 = wp.quat_rotate(wp.transform_get_rotation(ta), face_e1)
+    e2 = wp.quat_rotate(wp.transform_get_rotation(ta), face_e2)
+    pa = wp.transform_point(ta, face_c)
+    pb = wp.transform_point(tb, face_c)
+    c = 0.5 * (pa + pb)
+    vc = wp.vec3(0.0)
+    om = wp.vec3(0.0)
+    if first[w] == 0:
+        pc = wp.vec3(hist[w, 0], hist[w, 1], hist[w, 2])
+        vc = (c - pc) / dt
+        pn = wp.vec3(hist[w, 3], hist[w, 4], hist[w, 5])
+        p1 = wp.vec3(hist[w, 6], hist[w, 7], hist[w, 8])
+        p2 = wp.vec3(hist[w, 9], hist[w, 10], hist[w, 11])
+        om = 0.5 / dt * (wp.cross(n, n - pn) + wp.cross(e1, e1 - p1) + wp.cross(e2, e2 - p2))
+    first[w] = 0
     for k in range(3):
-        if fresh[w] == 1:
-            entry[w, k] = -true_bed[k]
-        bed[w, k] = true_bed[k] + entry[w, k]
-        entry[w, k] = entry[w, k] * decay
-        if fresh[w] == 1:
-            bed_prev[w, k] = bed[w, k]
-    wpar[w, 2] = GRAVITY * rz[2]
-    wpar[w, 3] = 1.0
-    if mode[w] == GRIPPED:
-        wpar[w, 3] = 0.0
+        hist[w, k] = c[k]
+        hist[w, 3 + k] = n[k]
+        hist[w, 6 + k] = e1[k]
+        hist[w, 9 + k] = e2[k]
+        pair[w * 32 + k] = c[k]
+        pair[w * 32 + 3 + k] = n[k]
+        pair[w * 32 + 6 + k] = e1[k]
+        pair[w * 32 + 9 + k] = e2[k]
+        pair[w * 32 + 12 + k] = vc[k]
+        pair[w * 32 + 15 + k] = om[k]
+    pair[w * 32 + 18] = half1
+    pair[w * 32 + 19] = half2
+    pair[w * 32 + 20] = 0.5 * wp.length(pb - pa) + slack
+    pair[w * 32 + 21] = grip[w]
+    pair[w * 32 + 22] = fmu
+    pair[w * 32 + 23] = wp.where(grip[w] > nmin, 1.0, 0.0)
 
 
 @wp.kernel
-def _guard(
-    out: wp.array2d[float],
+def _stage(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
-    body: int,
+    body_com: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+    plate: int,
     bpw: int,
-    mode: wp.array[int],
-    faults: wp.array[int],
+    first: wp.array[int],
+    shape: wp.array[int],
+    owner: wp.array[int],
+    gate: wp.array[int],
+    kind: wp.array[int],
+    nplanes: wp.array[int],
+    planes: wp.array2d[wp.vec4],
+    round_: wp.array[wp.vec2],
+    box_c: wp.array[wp.vec3],
+    box_h: wp.array[wp.vec3],
+    outline: wp.vec4,
+    out: wp.array[float],
+    half_thickness: float,
+    margin: float,
+    pad: float,
+    obstacles: wp.array[float],
+    nobs: wp.array[int],
+    obs_shape: wp.array2d[int],
+    obs_body: wp.array2d[int],
+    crowded: wp.array[int],
 ):
-    # A world whose elements or proxy went non-finite is faulted, once, and reports nothing from then on.
+    # One thread a world: the shapes that may touch the sheet this step, in B, as many as fit. A candidate is culled by its box
+    # against the sheet's (the outline's, between the lowest and highest node) and by any of its planes the whole box lies past.
     w = wp.tid()
-    b = body + w * bpw
-    tf = body_q[b]
-    ok = wp.isfinite(wp.transform_get_translation(tf)) and wp.isfinite(wp.transform_get_rotation(tf))
-    ok = ok and wp.isfinite(body_qd[b])
-    for k in range(FE.N_OUT):
-        ok = ok and wp.isfinite(out[w, k])
-    if not ok and mode[w] != FAULT:
-        mode[w] = FAULT
-        faults[w] = faults[w] + 1
-    if mode[w] == FAULT or mode[w] == CARRIED:
-        for k in range(FE.N_OUT):
-            out[w, k] = 0.0
+    inv = wp.transform_inverse(body_q[plate + w * bpw])
+    zmax = out[w * SH.N_OUT + SH.OUT_ZMAX]
+    zmin = out[w * SH.N_OUT + SH.OUT_ZMIN]
+    lo = wp.vec3(outline[0] - margin, outline[2] - margin, zmin - half_thickness - margin)
+    hi = wp.vec3(outline[1] + margin, outline[3] + margin, zmax + half_thickness + margin)
+    pc = 0.5 * (lo + hi)
+    ph = 0.5 * (hi - lo)
+    count = int(0)
+    over = int(0)
+    for c in range(first[w], first[w + 1]):
+        ob = owner[c]
+        ts = shape_transform[shape[c]]
+        vb = wp.vec3(0.0)
+        wb = wp.vec3(0.0)
+        cb = wp.vec3(0.0)
+        if ob >= 0:
+            ts = body_q[ob] * ts
+            vb = wp.spatial_top(body_qd[ob])
+            wb = wp.spatial_bottom(body_qd[ob])
+            cb = wp.transform_point(body_q[ob], body_com[ob])
+        rel = inv * ts
+        r = wp.quat_to_matrix(wp.transform_get_rotation(rel))
+        t = wp.transform_get_translation(rel)
+        bc = wp.transform_point(rel, box_c[c])
+        h = box_h[c]
+        bh = wp.vec3(
+            wp.abs(r[0, 0]) * h[0] + wp.abs(r[0, 1]) * h[1] + wp.abs(r[0, 2]) * h[2],
+            wp.abs(r[1, 0]) * h[0] + wp.abs(r[1, 1]) * h[1] + wp.abs(r[1, 2]) * h[2],
+            wp.abs(r[2, 0]) * h[0] + wp.abs(r[2, 1]) * h[1] + wp.abs(r[2, 2]) * h[2],
+        )
+        if wp.abs(bc[0] - pc[0]) > bh[0] + ph[0] or wp.abs(bc[1] - pc[1]) > bh[1] + ph[1]:
+            continue
+        if wp.abs(bc[2] - pc[2]) > bh[2] + ph[2]:
+            continue
+        k = kind[c]
+        n = nplanes[c]
+        apart = int(0)
+        for q in range(n):
+            pl = planes[c, q]
+            nn = r * wp.vec3(pl[0], pl[1], pl[2])
+            d = pl[3] + wp.dot(nn, t)
+            near = wp.dot(nn, pc) - (wp.abs(nn[0]) * ph[0] + wp.abs(nn[1]) * ph[1] + wp.abs(nn[2]) * ph[2])
+            if near - d > 0.0:
+                apart = 1
+        if apart == 1:
+            continue
+        if count >= SH.MAX_OBSTACLES:
+            over = 1
+            continue
+        o = (w * SH.MAX_OBSTACLES + count) * SH.OBSTACLE_STRIDE
+        for a in range(3):
+            obstacles[o + 2 * a] = wp.max(bc[a] - bh[a], lo[a] - margin)
+            obstacles[o + 2 * a + 1] = wp.min(bc[a] + bh[a], hi[a] + margin)
+        obstacles[o + 6] = float(k)
+        obstacles[o + 7] = float(n)
+        obstacles[o + 15] = wp.where(gate[c] == GATE_FINGER, pad, 0.0)
+        # B stands still: the shape's rate at B's origin, and its turn, in B's axes
+        wbb = wp.quat_rotate_inv(wp.transform_get_rotation(body_q[plate + w * bpw]), wb)
+        v0 = wp.quat_rotate_inv(
+            wp.transform_get_rotation(body_q[plate + w * bpw]),
+            vb + wp.cross(wb, wp.transform_get_translation(body_q[plate + w * bpw]) - cb),
+        )
+        for a in range(3):
+            obstacles[o + 9 + a] = v0[a]
+            obstacles[o + 12 + a] = wbb[a]
+        if k == 0:
+            for q in range(n):
+                pl = planes[c, q]
+                nn = r * wp.vec3(pl[0], pl[1], pl[2])
+                for a in range(3):
+                    obstacles[o + 16 + 4 * q + a] = nn[a]
+                obstacles[o + 19 + 4 * q] = pl[3] + wp.dot(nn, t)
+        else:
+            ax = r * wp.vec3(0.0, 0.0, 1.0)
+            for a in range(3):
+                obstacles[o + 16 + a] = t[a]
+                obstacles[o + 19 + a] = ax[a]
+            obstacles[o + 22] = round_[c][0]
+            obstacles[o + 23] = round_[c][1]
+        obs_shape[w, count] = shape[c]
+        obs_body[w, count] = ob
+        count += 1
+    nobs[w] = count
+    crowded[w] = crowded[w] + over
+
+
+@wp.kernel
+def _react(
+    nobs: wp.array[int],
+    obs_body: wp.array2d[int],
+    react: wp.array[float],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    plate: int,
+    bpw: int,
+    obs_force: wp.array2d[wp.vec3],
+    obs_press: wp.array2d[wp.spatial_vector],
+    body_f: wp.array[wp.spatial_vector],
+):
+    # One thread a world and staged shape: what the sheet's points put on the shape, in world axes, onto its body at the
+    # centre of mass, and read whole with its moment about the world's origin
+    w, k = wp.tid()
+    if k >= nobs[w]:
+        obs_force[w, k] = wp.vec3(0.0)
+        obs_press[w, k] = wp.spatial_vector()
+        return
+    tp = body_q[plate + w * bpw]
+    q = wp.transform_get_rotation(tp)
+    o = (w * SH.MAX_OBSTACLES + k) * 6
+    f = wp.quat_rotate(q, wp.vec3(react[o], react[o + 1], react[o + 2]))
+    m = wp.quat_rotate(q, wp.vec3(react[o + 3], react[o + 4], react[o + 5]))
+    at = wp.transform_get_translation(tp)
+    obs_force[w, k] = f
+    obs_press[w, k] = wp.spatial_vector(f, m + wp.cross(at, f))
+    ob = obs_body[w, k]
+    if ob < 0:
+        return
+    com = wp.transform_point(body_q[ob], body_com[ob])
+    wp.atomic_add(body_f, ob, wp.spatial_vector(f, m + wp.cross(at - com, f)))
 
 
 @wp.kernel
 def _wrench(
+    out: wp.array[float],
+    pair: wp.array[float],
     body_q: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-    body_mass: wp.array[float],
-    body: int,
+    body_com: wp.array[wp.vec3],
+    plate: int,
     bpw: int,
-    side: float,
-    thickness: float,
-    mode: wp.array[int],
-    fresh: wp.array[int],
-    seat: wp.array2d[float],
-    anchor: wp.array2d[float],
-    out: wp.array2d[float],
-    stiffness: float,
-    damping_ratio: float,
-    friction: float,
-    arm: float,
-    dt: float,
+    fa: int,
+    fb: int,
+    faults: wp.array[int],
+    clamp: wp.array2d[float],
     body_f: wp.array[wp.spatial_vector],
 ):
+    # the sheet's force and moment on the pair, about its centre, in B: half onto each finger, at its centre of mass
     w = wp.tid()
-    m = mode[w]
-    if m == DROPPED or m == FAULT:
+    f = wp.vec3(out[w * SH.N_OUT], out[w * SH.N_OUT + 1], out[w * SH.N_OUT + 2])
+    m = wp.vec3(out[w * SH.N_OUT + 3], out[w * SH.N_OUT + 4], out[w * SH.N_OUT + 5])
+    if not (wp.isfinite(f[0]) and wp.isfinite(f[1]) and wp.isfinite(f[2]) and wp.isfinite(m[0]) and wp.isfinite(m[1])):
+        faults[w] = faults[w] + 1
+        for k in range(9):
+            clamp[w, k] = 0.0
         return
-    b = body + w * bpw
-    tf = body_q[b]
-    p = wp.transform_get_translation(tf)
-    q = wp.transform_get_rotation(tf)
-    v = wp.spatial_top(body_qd[b])
-    om = wp.spatial_bottom(body_qd[b])
-    mass = body_mass[b]
-    inertia = mass * side * side / 12.0
-    omega0 = 0.5 / dt  # softened to half the substep rate, as the vacuum cup's spring is
-    k = wp.min(stiffness, mass * omega0 * omega0)
-    c = 2.0 * damping_ratio * wp.sqrt(k * mass)
-    kt = wp.min(stiffness * arm * arm, inertia * omega0 * omega0)
-    ct = 2.0 * damping_ratio * wp.sqrt(kt * inertia)
-    seat_p = wp.vec3(seat[w, 0], seat[w, 1], seat[w, 2])
-    seat_q = wp.quat(seat[w, 3], seat[w, 4], seat[w, 5], seat[w, 6])
-    qe = q * wp.quat_inverse(seat_q)
-    rv = wp.vec3(qe[0], qe[1], qe[2]) * (2.0 * wp.sign(qe[3]))  # the turn from the seat, small
-    f = wp.vec3(0.0)
-    tq = wp.vec3(0.0)
-    if m == CARRIED:
-        # A rigid sheet of its own weight: its four bottom corners kept above the bed's plane by a spring each.
-        top = seat_p[2] - 0.5 * thickness
-        for corner in range(4):
-            sx = float(corner % 2) - 0.5
-            sy = float(corner / 2) - 0.5
-            r = wp.quat_rotate(q, wp.vec3(sx * side, sy * side, -0.5 * thickness))
-            depth = top - (p[2] + r[2])
-            if depth > 0.0:
-                vz = (v + wp.cross(om, r))[2]
-                fc = wp.max(0.25 * k * depth - 0.5 * c * vz, 0.0)
-                f += wp.vec3(0.0, 0.0, fc)
-                tq += wp.cross(r, wp.vec3(0.0, 0.0, fc))
-        body_f[b] = body_f[b] + wp.spatial_vector(f, tq)
-        return
-    f = wp.vec3(0.0, 0.0, mass * GRAVITY)  # P's own weight, cancelled: the elements carry the plate's
-    if m == SEATED:
-        f += -k * (p - seat_p) - c * v
-        tq += -kt * rv - ct * om
+    tp = body_q[plate + w * bpw]
+    q = wp.transform_get_rotation(tp)
+    fw = wp.quat_rotate(q, f)
+    mw = wp.quat_rotate(q, m)
+    c = wp.transform_point(tp, wp.vec3(pair[w * 32], pair[w * 32 + 1], pair[w * 32 + 2]))
+    for k in range(3):
+        clamp[w, k] = fw[k]
+        clamp[w, 3 + k] = mw[k]
+        clamp[w, 6 + k] = c[k]
+    for s in range(2):
+        b = fa + w * bpw
+        if s == 1:
+            b = fb + w * bpw
+        com = wp.transform_point(body_q[b], body_com[b])
+        wp.atomic_add(body_f, b, wp.spatial_vector(0.5 * fw, 0.5 * mw + wp.cross(c - com, 0.5 * fw)))
+
+
+@wp.kernel
+def _shim(
+    out: wp.array[float],
+    pair: wp.array[float],
+    body_q: wp.array[wp.transform],
+    plate: int,
+    bpw: int,
+    fa: int,
+    face_c: wp.vec3,
+    face_n: wp.vec3,
+    face_e1: wp.vec3,
+    face_e2: wp.vec3,
+    shim: int,
+    thickness: float,
+    size: wp.array2d[wp.vec3],
+    pos: wp.array2d[wp.vec3],
+):
+    # the shim: the box of the pad faces the sheet overlaps, a sheet's thickness thick, on the first finger's face (its
+    # axes are the finger's own: the pair's frame is built from them); with nothing under the faces, a speck in the finger
+    w = wp.tid()
+    x0 = out[w * SH.N_OUT + SH.OUT_FOOTPRINT]
+    x1 = out[w * SH.N_OUT + SH.OUT_FOOTPRINT + 1]
+    y0 = out[w * SH.N_OUT + SH.OUT_FOOTPRINT + 2]
+    y1 = out[w * SH.N_OUT + SH.OUT_FOOTPRINT + 3]
+    tf = body_q[fa + w * bpw]
+    tp = body_q[plate + w * bpw]
+    qp = wp.transform_get_rotation(tp)
+    c = wp.transform_point(tp, wp.vec3(pair[w * 32], pair[w * 32 + 1], pair[w * 32 + 2]))
+    e1 = wp.quat_rotate(qp, wp.vec3(pair[w * 32 + 6], pair[w * 32 + 7], pair[w * 32 + 8]))
+    e2 = wp.quat_rotate(qp, wp.vec3(pair[w * 32 + 9], pair[w * 32 + 10], pair[w * 32 + 11]))
+    n = wp.quat_rotate(wp.transform_get_rotation(tf), face_n)
+    face = wp.transform_point(tf, face_c)
+    lat = c - n * wp.dot(c - face, n)
+    inv = wp.transform_inverse(tf)
+    if x1 > x0 and y1 > y0:
+        mid = lat + e1 * (0.5 * (x0 + x1)) + e2 * (0.5 * (y0 + y1)) + n * (0.5 * thickness)
+        h1 = 0.5 * (x1 - x0)
+        h2 = 0.5 * (y1 - y0)
+        ht = 0.5 * thickness
+        size[w, shim] = wp.vec3(
+            wp.abs(face_e1[0]) * h1 + wp.abs(face_e2[0]) * h2 + wp.abs(face_n[0]) * ht,
+            wp.abs(face_e1[1]) * h1 + wp.abs(face_e2[1]) * h2 + wp.abs(face_n[1]) * ht,
+            wp.abs(face_e1[2]) * h1 + wp.abs(face_e2[2]) * h2 + wp.abs(face_n[2]) * ht,
+        )
+        pos[w, shim] = wp.transform_point(inv, mid)
     else:
-        rx = wp.quat_rotate(q, wp.vec3(1.0, 0.0, 0.0))
-        ry = wp.quat_rotate(q, wp.vec3(0.0, 1.0, 0.0))
-        rz = wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))
-        f += rz * out[w, FE.OUT_FZ]
-        tq += rx * out[w, FE.OUT_TAU_X] + ry * out[w, FE.OUT_TAU_Y]
-        # In the plane, a stick spring on the offset from the seat that lets go at mu times the bed load.
-        if fresh[w] == 1:
-            anchor[w, 0] = p[0] - seat_p[0]
-            anchor[w, 1] = p[1] - seat_p[1]
-            anchor[w, 2] = rv[2]
-        cap = friction * out[w, FE.OUT_BED_LOAD]
-        fs = wp.vec2(-k * (p[0] - seat_p[0] - anchor[w, 0]), -k * (p[1] - seat_p[1] - anchor[w, 1]))
-        mag = wp.length(fs)
-        if mag > cap:
-            fs = fs * (cap / mag)
-            anchor[w, 0] = p[0] - seat_p[0] + fs[0] / k
-            anchor[w, 1] = p[1] - seat_p[1] + fs[1] / k
-        fx = fs[0] - c * v[0]
-        fy = fs[1] - c * v[1]
-        tot = wp.sqrt(fx * fx + fy * fy)
-        if tot > cap:
-            fx = fx * (cap / tot)
-            fy = fy * (cap / tot)
-        f += wp.vec3(fx, fy, 0.0)
-        cap_t = cap * arm
-        ts = -kt * (rv[2] - anchor[w, 2])
-        if wp.abs(ts) > cap_t:
-            ts = wp.sign(ts) * cap_t
-            anchor[w, 2] = rv[2] + ts / kt
-        tz = ts - ct * om[2]
-        if wp.abs(tz) > cap_t:
-            tz = wp.sign(tz) * cap_t
-        tq += wp.vec3(0.0, 0.0, tz)
-    body_f[b] = body_f[b] + wp.spatial_vector(f, tq)
+        size[w, shim] = wp.vec3(1.0e-6, 1.0e-6, 1.0e-6)
+        pos[w, shim] = wp.transform_point(inv, lat) - face_n * 2.0e-3
 
 
-# =============================================================================
-# The entity
-# =============================================================================
+@wp.kernel
+def _grip_force(
+    nacon: wp.array[int],
+    geom: wp.array[wp.vec2i],
+    worldid: wp.array[int],
+    force: wp.array[wp.spatial_vector],
+    shim: int,
+    partner: wp.array[int],
+    grip: wp.array[float],
+):
+    # the grip force: the normal force of the shim's contacts with the second finger
+    i = wp.tid()
+    if i >= nacon[0]:
+        return
+    g = geom[i]
+    if (g[0] == shim and partner[g[1]] == 1) or (g[1] == shim and partner[g[0]] == 1):
+        f = force[i]
+        wp.atomic_add(grip, worldid[i], wp.length(wp.vec3(f[0], f[1], f[2])))
+
+
+@wp.kernel
+def _draw_sheet(
+    body_q: wp.array[wp.transform],
+    u: wp.array[wp.float64],
+    nodes: wp.array[wp.vec3],
+    node_id: wp.array[int],
+    nn: int,
+    plate: int,
+    bpw: int,
+    first: int,
+    per_world: int,
+    particle_q: wp.array[wp.vec3],
+):
+    # each world's sheet node, from B into the world: what MagneticPlateRef.sheet() gives, for the renderers' mesh to read
+    world, k = wp.tid()
+    id = node_id[k]
+    o = 3 * (world * nn + id)
+    d = wp.vec3(float(u[o]), float(u[o + 1]), float(u[o + 2]))
+    particle_q[first + world * per_world + k] = wp.transform_point(body_q[plate + world * bpw], nodes[k] + d)
+
+
+def _fixed_bodies(model) -> np.ndarray:
+    """Per body: whether it is fixed to the world through fixed joints only."""
+    import newton
+
+    kind, parent, child = model.joint_type.numpy(), model.joint_parent.numpy(), model.joint_child.numpy()
+    fixed = np.zeros(model.body_count, bool)
+    welded = kind == int(newton.JointType.FIXED)
+    while True:
+        new = welded & ((parent < 0) | fixed[np.maximum(parent, 0)]) & ~fixed[child]
+        if not new.any():
+            return fixed
+        fixed[child[new]] = True
+
+
+def _rotation(q: np.ndarray) -> np.ndarray:
+    x, y, z, w = (float(v) for v in q)
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def _compose(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``a * b`` for transforms ``(p, q)`` as Newton stores them, as a rotation and a translation."""
+    ra = _rotation(a[3:7])
+    return ra @ _rotation(b[3:7]), ra @ b[:3] + a[:3]
+
+
+def _relative(frame: np.ndarray, pose) -> tuple[np.ndarray, np.ndarray]:
+    """``pose`` (a stored transform or a rotation and translation) in ``frame``'s axes."""
+    r, t = pose if isinstance(pose, tuple) else (_rotation(pose[3:7]), pose[:3])
+    rf = _rotation(frame[3:7])
+    return rf.T @ r, rf.T @ (t - frame[:3])
+
+
+def _touches(pose: tuple[np.ndarray, np.ndarray], geometry, box: tuple[np.ndarray, np.ndarray]) -> bool:
+    """Whether a shape at ``pose`` meets the axis-aligned ``box``: its own box does, and none of its planes has the
+    box wholly outside."""
+    r, t = pose
+    _, _, planes, centre, half = geometry
+    c, h = r @ centre + t, np.abs(r) @ half
+    pc, ph = 0.5 * (box[0] + box[1]), 0.5 * (box[1] - box[0])
+    if np.any(np.abs(c - pc) > h + ph):
+        return False
+    for *n, d in planes:
+        nn = r @ np.asarray(n)
+        if nn @ pc - np.abs(nn) @ ph - (d + nn @ t) > 0.0:
+            return False
+    return True
+
+
+def _box_planes(centre: np.ndarray, half: np.ndarray) -> list[tuple[float, float, float, float]]:
+    return [
+        tuple(float(v) for v in (*(sign * np.eye(3)[a]), sign * centre[a] + half[a]))
+        for a in range(3)
+        for sign in (1.0, -1.0)
+    ]
+
+
+def _shape_geometry(kind: int, scale: np.ndarray, source: Any):
+    """A shape as the sheet touches it, in its own frame: ``(kind, (radius, half height), planes, box centre, box
+    half)``, the kinds the step kernel's (0 a convex polytope, 1 a sphere, 2 a capsule, 3 a cylinder, the round ones
+    along their z). A mesh is its convex hull, as MuJoCo collides it, or past ``MAX_PLANES`` faces its bounding box;
+    a plane is its half-space. ``None`` for a shape it does not touch."""
+    import newton
+
+    g = newton.GeoType
+    sx, sy, sz = (float(v) for v in scale[:3])
+    zero = np.zeros(3)
+    if kind == g.BOX:
+        half = np.array([sx, sy, sz])
+        return 0, (0.0, 0.0), _box_planes(zero, half), zero, half
+    if kind == g.PLANE:
+        big = 1.0e3
+        return 0, (0.0, 0.0), [(0.0, 0.0, 1.0, 0.0)], np.array([0.0, 0.0, -big]), np.array([big, big, big])
+    if kind == g.SPHERE:
+        return 1, (sx, 0.0), [], zero, np.array([sx, sx, sx])
+    if kind == g.CAPSULE:
+        return 2, (sx, sy), [], zero, np.array([sx, sx, sy + sx])
+    if kind == g.CYLINDER:
+        return 3, (sx, sy), [], zero, np.array([sx, sx, sy])
+    if kind in (g.ELLIPSOID, g.CONE):
+        half = np.array([sx, sy, sz]) if kind == g.ELLIPSOID else np.array([sx, sx, sy])
+        return 0, (0.0, 0.0), _box_planes(zero, half), zero, half
+    if kind in (g.MESH, g.CONVEX_MESH) and source is not None:
+        v = np.asarray(source.vertices, np.float64).reshape(-1, 3) * np.array([sx, sy, sz])
+        lo, hi = v.min(axis=0), v.max(axis=0)
+        centre, half = 0.5 * (lo + hi), 0.5 * (hi - lo)
+        tri = np.asarray(source.indices, np.int64).reshape(-1, 3)
+        n = np.cross(v[tri[:, 1]] - v[tri[:, 0]], v[tri[:, 2]] - v[tri[:, 0]])
+        size = float(np.max(hi - lo))
+        length = np.linalg.norm(n, axis=1)
+        keep = length > 1.0e-12 * max(size, 1.0e-9) ** 2
+        n = n[keep] / length[keep, None]
+        d = np.einsum("ij,ij->i", n, v[tri[keep, 0]])
+        out = n @ v.mean(axis=0) > d
+        n[out], d[out] = -n[out], -d[out]
+        # a hull's face has every vertex on its inner side; a mesh with a face that does not is not convex
+        support = (v @ n.T - d[None, :] <= 1.0e-5 * size).all(axis=0)
+        _, at = np.unique(np.round(np.c_[n, d / max(size, 1.0e-9)] * 1.0e4), axis=0, return_index=True)
+        unique = sorted(set(at.tolist()))
+        if support.all() and 4 <= len(unique) <= SH.MAX_PLANES:
+            return 0, (0.0, 0.0), [(*n[k], d[k]) for k in unique], centre, half
+        return 0, (0.0, 0.0), _box_planes(centre, half), centre, half
+    return None
 
 
 class MagneticPlateRef(Ref):
@@ -682,184 +655,244 @@ class MagneticPlateRef(Ref):
     __slots__ = ()
 
     def readings(self) -> dict[str, np.ndarray]:
-        """Per world: ``mode`` (0 seated, 1 gripped, 2 dropped, 3 faulted, 4 carried), the force and torques the
-        elements put on the proxy body, the attached area [m^2], the magnet's pull [N], the bed's load on the attached
-        nodes [N], ``grip`` (the pinch's normal force [N]), ``slips`` (times the plate began to slip in the pads),
-        ``beyond_model`` (1 once the plate sloped past ``slope_limit``) and ``faults`` (times it went non-finite)."""
+        """Per world, from the last physics step: ``phase`` (0 on the bed, 1 held with some on the bed, 2 carried, 3 off
+        the bed and not held), ``grip`` (the pair's normal force [N]), ``held_area`` (what the pads hold [m^2]),
+        ``attached_area`` (within a decay length of the bed [m^2]), ``pull`` (the magnet's total pull [N]), ``bed_load``
+        (the bed's [N]), ``lift`` (the highest node over the bed [m]), ``contact`` (what the sheet put on the shapes it
+        touched, summed [N]), ``crowded`` (steps on which more shapes stood near the plate than it stages), ``faults``
+        (steps its sheet went non-finite and its wrench was dropped) and ``speed`` (the fastest node [m/s])."""
         return self.entity.readings()
+
+    def contacts(self) -> dict[str, np.ndarray]:
+        """Per world and staged shape, the shape, the force the sheet put on it and that push's moment about the world's
+        origin [N, N m], in world axes."""
+        return self.entity.contacts()
+
+    def sheet(self) -> np.ndarray:
+        """Per world, where the sheet's nodes stand in the world, ``(worlds, nodes, 3)`` [m]."""
+        return self.entity.sheet()
 
 
 @register_entity("magnetic_plate")
 class EntityMagneticPlate(EntityRigid):
-    """The proxy body, its weld rows to the fingers and the finite elements behind it, one set per world."""
+    """The welded frame B, the pair's shim and the shell behind them, one set per world."""
 
     spec: MagneticPlateSpec
     world_aware = True
     ref = MagneticPlateRef
 
-    def build(self, builder, episode) -> None:
-        before = builder.shape_count
-        super().build(builder, episode)
-        # Everything built before the plate (the place, the scenery) is the bed and its surroundings: the
-        # plate's own shape does not touch it, and the elements' bed plane stands in for it. A finger built
-        # before it (a robot builds first) is not the bed.
-        fingers = set(self.spec.fingers)
-        for mine in range(before, builder.shape_count):
-            for other in range(before):
-                body = int(builder.shape_body[other])
-                if body < 0 or builder.body_label[body].split("/")[-1] not in fingers:
-                    builder.add_shape_collision_filter_pair(other, mine)
+    def _add_primitive(self, builder, pose) -> None:
+        """B: a body welded where the spec puts the plate, with no shape, and the sheet's particles for the renderers."""
+        xform = wp.transform(tuple(float(v) for v in pose[:3]), wp.quat(*[float(v) for v in pose[3:7]]))
+        self.body = self._add_welded_link(builder, xform)
+        r = _rotation(np.asarray(pose[3:7], float))
+        if abs(r[2, 2]) < 1.0 - 1.0e-6:
+            raise ValueError(
+                f"magnetic plate {self.spec.name!r} may only be turned about the vertical, got {pose[3:7]}"
+            )
+        self._shape_mark = builder.shape_count
+        self._add_sheet(builder, pose)
+
+    def _add_sheet(self, builder, pose) -> None:
+        """One inert, massless particle per sheet node, for the renderers' mesh to stand on, flat at the seat for now.
+
+        Flags 0: no solver or collision pass reads a particle that is not active, so nothing acts on them; the
+        :func:`_draw_sheet` stage writes them from the shell after every control step. They are not in
+        :meth:`owned_particles`.
+        """
+        grid = plate_grid(self.spec.plate)
+        X, Y = grid.node_coordinates()
+        rotation = _rotation(np.asarray(pose[3:7], float))
+        flat = np.stack([X[grid.exists], Y[grid.exists], np.zeros(int(grid.exists.sum()))], -1)
+        world = flat @ rotation.T + np.asarray(pose[:3], float)
+        first = builder.particle_count
+        for p in world:
+            builder.add_particle(
+                wp.vec3(*[float(v) for v in p]), wp.vec3(0.0, 0.0, 0.0), mass=0.0, radius=1.0e-3, flags=0
+            )
+        self._sheet_range = (first, builder.particle_count)
+
+    def owned_particles(self) -> np.ndarray:
+        return np.zeros(0, dtype=np.int32)
+
+    def extra_handles(self, model) -> dict[str, Any]:
+        """The sheet as a mesh over its nodes' particles (in the order of :meth:`MagneticPlateRef.sheet`)."""
+        from robosimstudio.scene.handles import DeformableHandle
+
+        del model
+        first, last = self._sheet_range
+        return {
+            f"{self.name}_sheet": DeformableHandle(
+                name=f"{self.name}_sheet",
+                particles=np.arange(first, last, dtype=np.int32),
+                triangles=plate_grid(self.spec.plate).triangles(),
+            )
+        }
 
     def after_scene_built(self, builder, entities) -> None:
-        """One switched-off weld row from each finger (body 1) to the plate (body 2)."""
+        """The shim on the first finger's face; the two fingers' shapes do not touch each other."""
         del entities
-        from newton.solvers import SolverMuJoCo
-
         from robosimstudio.scene.entity import label_index
 
-        if len(self.spec.fingers) > MAX_FINGERS:
-            raise ValueError(f"a magnetic plate keeps at most {MAX_FINGERS} fingers, got {self.spec.fingers}")
-        defaults = {
-            key: attr.default
-            for key, attr in builder.custom_attributes.items()
-            if getattr(attr, "frequency", None) == "mujoco:equality_constraint"
-        }
-        self._finger_bodies, self._weld_rows = [], []
-        for name in self.spec.fingers:
-            finger = label_index(builder.body_label, name)
-            indices = builder.add_custom_values(
-                **{
-                    **defaults,
-                    "mujoco:equality_constraint_type": int(SolverMuJoCo.EqType.WELD),
-                    "mujoco:equality_constraint_objtype": 1,  # mjOBJ_BODY
-                    "mujoco:equality_constraint_body1": finger,
-                    "mujoco:equality_constraint_body2": int(self.body),
-                    "mujoco:equality_constraint_torquescale": 1.0,
-                    "mujoco:equality_constraint_label": f"{self.spec.name}/grip/{name}",
-                    "mujoco:equality_constraint_enabled": False,
-                    "mujoco:equality_constraint_world": builder.current_world,
-                }
-            )
-            self._finger_bodies.append(finger)
-            self._weld_rows.append(int(indices["mujoco:equality_constraint_type"]))
-        # Two fingers on the faces of a 0.5 mm sheet stand closer than their contacts' give: unfiltered, a 235 N pinch
-        # pressed 75 N pad on pad through the sheet instead of on it.
-        shapes = [
-            [s for s in range(builder.shape_count) if int(builder.shape_body[s]) == b] for b in self._finger_bodies
-        ]
-        for i, mine in enumerate(shapes):
-            for theirs in shapes[i + 1 :]:
-                for a in mine:
-                    for b in theirs:
-                        builder.add_shape_collision_filter_pair(a, b)
+        if len(self.spec.fingers) != 2:
+            raise ValueError(f"a magnetic plate is pinched by two fingers, got {self.spec.fingers}")
+        fa, fb = (label_index(builder.body_label, name) for name in self.spec.fingers)
+        self._finger_bodies = [fa, fb]
+        shapes = [[s for s in range(builder.shape_count) if int(builder.shape_body[s]) == b] for b in (fa, fb)]
+        # two fingers on the faces of a 0.5 mm sheet stand closer than their contacts' give: unfiltered, a 235 N pinch
+        # pressed pad on pad through the sheet instead of on it. The shim is added after these, so it meets the second.
+        for a in shapes[0]:
+            for b in shapes[1]:
+                builder.add_shape_collision_filter_pair(a, b)
+        face = self.spec.pad_face
+        e1, n = np.asarray(face.along, float), np.asarray(face.normal, float)
+        for v in (e1, n):
+            if np.sort(np.abs(v))[-1] < 1.0 - 1.0e-9 or abs(np.linalg.norm(v) - 1.0) > 1.0e-9:
+                raise ValueError(f"the pad face's axes must be a finger's own axes, got {face}")
+        cfg = builder.default_shape_cfg.copy()
+        cfg.density = 0.0
+        cfg.mu = 0.0
+        cfg.has_particle_collision = False
+        cfg.is_visible = False
+        cfg.gap = self.spec.contact_gap if self.spec.contact_gap is not None else 2.0e-4
+        t = self.spec.plate.contact_thickness
+        c = np.asarray(face.centre, float) + n * 0.5 * t
+        shim = builder.add_shape_box(
+            body=fa,
+            xform=wp.transform(tuple(float(v) for v in c), wp.quat_identity()),
+            hx=float(abs(e1[0]) * face.half[0] + abs(n[0]) * 0.5 * t + 1.0e-3 * (1 - abs(e1[0]) - abs(n[0]))),
+            hy=float(abs(e1[1]) * face.half[0] + abs(n[1]) * 0.5 * t + 1.0e-3 * (1 - abs(e1[1]) - abs(n[1]))),
+            hz=float(abs(e1[2]) * face.half[0] + abs(n[2]) * 0.5 * t + 1.0e-3 * (1 - abs(e1[2]) - abs(n[2]))),
+            label=f"{self.spec.name}_shim",
+            cfg=cfg,
+        )
+        # the shim's contacts take its condim (1: no friction) and its solref and solimp, as it outranks the finger's shapes
+        priority = builder.custom_attributes["mujoco:geom_priority"]
+        condim = builder.custom_attributes["mujoco:condim"]
+        ranks = priority.values or {}
+        top = max((int(ranks.get(s, priority.default)) for mine in shapes for s in mine), default=priority.default)
+        priority.values = {**ranks, shim: top + 1}
+        condim.values = {**(condim.values or {}), shim: 1}
+        self._template_shim = shim
 
     def contribute_hooks(self, hooks) -> None:
         model = self.stepping_model or self.model
         worlds = self.worlds
         self._nw = worlds.num_worlds if worlds is not None else 1
-        self._bpw = worlds.bodies_per_world if worlds is not None else 0
+        self._bpw = worlds.bodies_per_world if worlds is not None else model.body_count
         self._device = model.device
         self._model = model
         spec = self.spec
-        self.fe = FE.PlateFE(spec.plate, spec.magnet, nworld=self._nw, device=self._device)
+        mu = 1.0 if spec.friction is None else float(spec.friction)
+        self._mu = mu
+        self.shell = SH.PlateShell(
+            spec.plate,
+            spec.magnet,
+            nworld=self._nw,
+            device=self._device,
+            bed_stiffness=spec.bed_stiffness,
+            grip_stiffness=(spec.grip_stiffness, spec.grip_stiffness_along),
+            grip_damping_ratio=spec.grip_damping_ratio,
+            clamp_stiffness=spec.clamp_stiffness,
+            foam_stiffness=spec.pad_stiffness,
+            foam_thickness=spec.pad_foam_thickness,
+            obstacle_friction=mu,
+            bed_friction=spec.bed_friction,
+        )
         dev, nw = self._device, self._nw
-        zi = lambda *shape: wp.zeros(shape, dtype=int, device=dev)  # noqa: E731
-        zf = lambda *shape: wp.zeros(shape, dtype=float, device=dev)  # noqa: E731
-        self.mode = zi(nw)
-        self._runs, self._fresh = zi(nw, 3), zi(nw)
-        self._counts, self._box, self._patch = zi(nw, 2), zf(nw, 4), zf(nw, 4)
-        self._face_n, self._finger_n = zf(nw, 2), zf(nw, MAX_FINGERS)
-        self._seat, self._anchor, self._entry = zf(nw, 7), zf(nw, 3), zf(nw, 3)
-        self._faults, self._beyond, self._slips, self._slipping = zi(nw), zi(nw), zi(nw), zi(nw)
-        self._weld_on = wp.full(nw, -1, dtype=int, device=dev)
-        self._weld_face, self._grip = zi(nw), zf(nw)
-        self.weld = zf(nw, 9)
-        """Per world, the weld's force and torque on the plate body about its anchor, and the anchor, in world axes
-        [N, N m, m]. What the finger feels is the opposite, at the same point."""
-        # Until a reset writes it again, the seat is where the spec stood the plate.
-        declared = np.asarray(self._body_frame(self._placed(self._declared)), np.float32)[:7]
-        self._seat.assign(np.tile(declared, (nw, 1)))
-        self._is_p: wp.array | None = None
+        self._grip = wp.zeros(nw, dtype=float, device=dev)
+        self._first = wp.ones(nw, dtype=int, device=dev)
+        self._hist = wp.zeros((nw, 12), dtype=float, device=dev)
+        self._faults, self._crowded = wp.zeros(nw, dtype=int, device=dev), wp.zeros(nw, dtype=int, device=dev)
+        mo = SH.MAX_OBSTACLES
+        self.obstacle_shape = wp.full((nw, mo), -1, dtype=int, device=dev)
+        """Per world and staged shape, the model's shape index; the first ``nobs`` of each world are staged."""
+        self.obstacle_body = wp.full((nw, mo), -1, dtype=int, device=dev)
+        self.obstacle_force = wp.zeros((nw, mo), dtype=wp.vec3, device=dev)
+        self.obstacle_press = wp.zeros((nw, mo), dtype=wp.spatial_vector, device=dev)
+        """Per world and staged shape, what the sheet's points pressed on it: the force and its moment about the world's
+        origin, in world axes [N, N m]. ``obstacle_body`` says whose it is."""
+        self.clamp = wp.zeros((nw, 9), dtype=float, device=dev)
+        """Per world, what the sheet put on the fingers through the pair, in world axes: the force [N] and the moment about
+        the pair's centre [N m], and that centre [m]. The two fingers took half each."""
+        self._set_obstacles()
+        grid = self.shell.grid
+        X, Y = grid.node_coordinates()
+        self._nodes = wp.array(
+            np.stack([X[grid.exists], Y[grid.exists], np.zeros(int(grid.exists.sum()))], 1), dtype=wp.vec3, device=dev
+        )
+        self._node_id = wp.array(np.flatnonzero(grid.exists.ravel()), dtype=int, device=dev)
         hooks.add("rigid_force", self._force_stage, name=f"magnetic-plate:{self.name}")
+        hooks.add("after", self._draw, name=f"magnetic-plate-sheet:{self.name}")
 
     # ------------------------------------------------------------------ the substep
     def _force_stage(self, state, dt) -> None:
-        spec, fe, dev, nw = self.spec, self.fe, self._device, self._nw
-        n = spec.plate.nodes
+        spec, sh, dev, nw, model = self.spec, self.shell, self._device, self._nw, self._model
+        if abs(dt - sh.physics_dt) > 1.0e-6:
+            raise RuntimeError(f"the plate's shell steps {sh.physics_dt} s and the scene's physics step is {dt} s")
+        fa, fb = self._finger_bodies
+        face = spec.pad_face
+        n = wp.vec3(*face.normal)
+        e1 = wp.vec3(*face.along)
+        e2 = wp.vec3(*np.cross(face.normal, face.along))
         wp.launch(
-            FE.reset_kernel, dim=(nw, n, n), device=dev,
-            inputs=[self._fresh, fe.w, fe.v, fe.hold, fe.bed, fe.bed_prev],
-        )  # fmt: skip
-        wp.launch(_patch, dim=(nw, n, n), inputs=[self._fresh, self._patch, fe.hold, spec.plate.side, fe.h], device=dev)
-        wp.launch(
-            _pose, dim=nw, device=dev,
+            _pair, dim=nw, device=dev,
             inputs=[
-                state.body_q, self.body, self._bpw, self._seat, self.mode, self._fresh, fe.bed, fe.bed_prev,
-                self._entry, float(np.exp(-dt / ENTRY_TIME)), fe.wpar,
+                state.body_q, self.body, self._bpw, fa, fb, wp.vec3(*face.centre), n, e1, e2, face.half[0], face.half[1],
+                1.0e-3, self._grip, 2.0 * self._mu, spec.grip_threshold, float(dt), self._first, self._hist, sh.pair,
             ],
         )  # fmt: skip
-        fe.step()
+        ob = self._obstacles
         wp.launch(
-            _guard, dim=nw, device=dev,
-            inputs=[fe.out, state.body_q, state.body_qd, self.body, self._bpw, self.mode, self._faults],
+            _stage, dim=nw, device=dev,
+            inputs=[
+                state.body_q, state.body_qd, model.body_com, model.shape_transform, self.body, self._bpw, ob["first"],
+                ob["shape"], ob["owner"], ob["gate"], ob["kind"], ob["nplanes"], ob["planes"], ob["round"], ob["box_c"],
+                ob["box_h"], ob["outline"], sh.out, 0.5 * spec.plate.contact_thickness, STAGE_MARGIN, spec.pad_stiffness,
+                sh.obstacles, sh.nobs, self.obstacle_shape, self.obstacle_body, self._crowded,
+            ],
         )  # fmt: skip
-        self._sync_welds()
+        sh.step()
+        wp.launch(
+            _react, dim=(nw, SH.MAX_OBSTACLES), device=dev,
+            inputs=[
+                sh.nobs, self.obstacle_body, sh.react, state.body_q, model.body_com, self.body, self._bpw,
+                self.obstacle_force, self.obstacle_press, state.body_f,
+            ],
+        )  # fmt: skip
         wp.launch(
             _wrench, dim=nw, device=dev,
+            inputs=[sh.out, sh.pair, state.body_q, model.body_com, self.body, self._bpw, fa, fb, self._faults, self.clamp, state.body_f],
+        )  # fmt: skip
+        wp.launch(
+            _shim, dim=nw, device=dev,
             inputs=[
-                state.body_q, state.body_qd, self._model.body_mass, self.body, self._bpw, spec.plate.side,
-                spec.plate.thickness, self.mode, self._fresh, self._seat, self._anchor, fe.out, spec.seat_stiffness,
-                spec.seat_damping_ratio, spec.plate.friction, spec.friction_arm, float(dt), state.body_f,
+                sh.out, sh.pair, state.body_q, self.body, self._bpw, fa, wp.vec3(*face.centre), n, e1, e2, self._shim_geom,
+                spec.plate.contact_thickness, self.solver.mjw_model.geom_size, self.solver.mjw_model.geom_pos,
             ],
         )  # fmt: skip
 
     def _contact_stage(self, state, dt) -> None:
-        del dt
-        data, model, dev, nw = self.solver.mjw_data, self.solver.mjw_model, self._device, self._nw
-        wp.launch(_scan_begin, dim=nw, inputs=[self._counts, self._box, self._face_n, self._finger_n], device=dev)
+        """After MuJoCo's solve: the grip force the next step's pair holds with."""
+        del state, dt
+        data, model, dev = self.solver.mjw_data, self.solver.mjw_model, self._device
+        self._grip.zero_()
         with wp.ScopedDevice(dev):
-            self._mjw.contact_force(self.solver.mjw_model, data, self._ids, True, self._cforce)
+            self._mjw.contact_force(model, data, self._ids, True, self._cforce)
         wp.launch(
-            _scan, dim=int(data.contact.geom.shape[0]), device=dev,
-            inputs=[
-                data.nacon, data.contact.geom, data.contact.worldid, data.contact.pos, data.contact.frame,
-                self._cforce, self._is_p, self._geom_finger, state.body_q, self.body, self._bpw, self._counts,
-                self._box, self._face_n, self._finger_n,
-            ],
+            _grip_force, dim=int(data.contact.geom.shape[0]), device=dev,
+            inputs=[data.nacon, data.contact.geom, data.contact.worldid, self._cforce, self._shim_geom, self._partner, self._grip],
         )  # fmt: skip
-        wp.launch(
-            _weld_read, dim=nw, device=dev,
-            inputs=[
-                data.nefc, data.efc.type, data.efc.id, data.efc.force, self._rows, self._weld_on, model.eq_data,
-                state.body_q, self.body, self._bpw, self.weld,
-            ],
-        )  # fmt: skip
-        spec = self.spec
-        wp.launch(
-            _modes, dim=nw, device=dev,
-            inputs=[
-                self._counts, self._box, self._face_n, self._finger_n, self.fe.out, self.mode, self._runs,
-                self._fresh, self._patch, self._weld_on, self._weld_face, self._grip, self._beyond, state.body_q,
-                self.body, self._bpw, self._fingers, self._rows, model.eq_data, len(self._weld_rows),
-                spec.grip_threshold, spec.slope_limit, spec.entry_steps, spec.release_steps, spec.carry_steps,
-                spec.reseat_fraction * spec.plate.side**2,
-            ],
-        )  # fmt: skip
-        wp.launch(
-            _slip, dim=nw, device=dev,
-            inputs=[
-                self.mode, self._fresh, self._weld_on, self.weld, self._grip, self._patch, self._mu, state.body_q,
-                self.body, self._bpw, self._fingers, self._rows, model.eq_data, self._slipping, self._slips,
-            ],
-        )  # fmt: skip
-        self._sync_welds()
 
-    def _sync_welds(self) -> None:
-        if self._weld_rows:
-            wp.launch(
-                _weld_sync, dim=(self._nw, len(self._weld_rows)), device=self._device,
-                inputs=[self.mode, self._weld_on, self._rows, self.solver.mjw_data.eq_active],
-            )  # fmt: skip
+    def _draw(self, state, dt=0.0) -> None:
+        """Write every world's sheet nodes into the particles the renderers draw it by."""
+        del dt
+        per_world = self.worlds.particles_per_world if self.worlds is not None else 0
+        wp.launch(
+            _draw_sheet, dim=(self._nw, self._nodes.shape[0]), device=self._device,
+            inputs=[state.body_q, self.shell.u, self._nodes, self._node_id, self.shell.nn, self.body, self._bpw,
+                    self._sheet_range[0], per_world, state.particle_q],
+        )  # fmt: skip
 
     # ------------------------------------------------------------------ lifecycle
     def on_scene_ready(self, pipeline) -> None:
@@ -873,117 +906,200 @@ class EntityMagneticPlate(EntityRigid):
         import mujoco_warp as mjw
 
         self.solver, self._mjw = solver, mjw
-        dev = self._device
-        cap = int(solver.mjw_data.contact.geom.shape[0])
+        dev, nw = self._device, self._nw
+        model, data = solver.mjw_model, solver.mjw_data
+        cap = int(data.contact.geom.shape[0])
         self._ids = wp.array(np.arange(cap, dtype=np.int32), dtype=int, device=dev)
         self._cforce = wp.zeros(cap, dtype=wp.spatial_vector, device=dev)
         shape_of = solver.mjc_geom_to_newton_shape.numpy()[0]
         body_of = self._model.shape_body.numpy()
-        mine = {int(s) for s in self._model_shapes()}
-        self._exclude_filtered(solver, shape_of, mine)
-        self._is_p = wp.array([1 if int(s) in mine else 0 for s in shape_of], dtype=int, device=dev)
-        fingers = getattr(self, "_finger_bodies", [])
-        rows = getattr(self, "_weld_rows", [])
-        finger_of = {b: k for k, b in enumerate(fingers)}
-        self._geom_finger = wp.array(
-            [finger_of.get(int(body_of[s]), -1) if s >= 0 else -1 for s in shape_of], dtype=int, device=dev
-        )
-        # The MuJoCo row of each finger's weld: world 0's rows are the template's.
-        to_newton = solver.mjc_eq_to_newton_eq.numpy() if rows else np.zeros((1, 0), np.int32)
-        mjc = [int(np.flatnonzero(to_newton[0] == r)[0]) for r in rows]
-        model, data = solver.mjw_model, solver.mjw_data
-        if rows and (model.eq_data.shape[0] != self._nw or data.eq_active.shape[0] != self._nw):
-            raise RuntimeError(f"the plate's weld needs eq_data per world, got {tuple(model.eq_data.shape)}")
-        # The stiffest reference the solver takes at its step (twice the timestep), as the default would be 20 ms.
-        if mjc:
-            solref = model.eq_solref.numpy()
-            solref[:, mjc] = (2.0 * float(model.opt.timestep.numpy()[0]), 1.0)
-            model.eq_solref.assign(solref)
-            attr = getattr(getattr(self._model, "mujoco", None), "eq_solref", None)
-            if attr is not None:
-                at = attr.numpy()
-                at[[int(r) for r in to_newton[:, mjc].ravel()]] = solref[0, mjc[0]]
-                attr.assign(at)
-        friction = model.geom_friction.numpy()[0, :, 0]
-        plate_mu = max((float(friction[g]) for g, s in enumerate(shape_of) if int(s) in mine), default=1.0)
-        mu = []
-        for b in fingers:
-            theirs = [float(friction[g]) for g, s in enumerate(shape_of) if s >= 0 and int(body_of[s]) == b]
-            mu.append(max([plate_mu, *theirs]))
-        # Warp arrays cannot be empty: a plate with no fingers keeps one unused slot.
-        self._rows = wp.array(mjc or [0], dtype=int, device=dev)
-        self._fingers = wp.array(list(fingers) or [0], dtype=int, device=dev)
-        self._mu = wp.array(mu or [1.0], dtype=float, device=dev)
+        shim = self._shim_shape()
+        _, fb = self._finger_bodies
+        geoms = np.arange(len(shape_of))
+        is_shim = shape_of == shim
+        if not is_shim.any():
+            raise RuntimeError(f"the plate's shim (shape {shim}) is not a MuJoCo geom")
+        self._shim_geom = int(geoms[is_shim][0])
+        on_b = np.array([s >= 0 and int(body_of[s]) == fb for s in shape_of])
+        self._partner = wp.array(on_b.astype(np.int32), dtype=int, device=dev)
+        # the shim's size and place are per world
+        for name in ("geom_size", "geom_pos"):
+            arr = getattr(model, name)
+            if arr.shape[0] != nw:
+                setattr(model, name, wp.array(np.tile(arr.numpy()[:1], (nw, 1, 1)), dtype=arr.dtype, device=dev))
+        # the shim touches the second finger and nothing else: MuJoCo's own pair table, for every other geom
+        pairs = {tuple(sorted((int(self._shim_geom), int(g)))) for g in geoms[~on_b & ~is_shim]}
+        for table, ids in (
+            (model.nxn_geom_pair, model.nxn_pairid),
+            (model.nxn_geom_pair_filtered, model.nxn_pairid_filtered),
+        ):
+            rows = [k for k, p in enumerate(table.numpy().tolist()) if tuple(p) in pairs]
+            if rows:
+                pid = ids.numpy()
+                pid[rows, 0] = -2  # MuJoCo Warp's excluded contact; a collision sensor's column is left alone
+                ids.assign(pid)
         pipeline.schedule.add(
             Stage(name=f"magnetic-plate-contacts:{self.name}", fn=self._contact_stage, phase="post_solve")
         )
         pipeline.invalidate_graph()
         self.pipeline = pipeline
 
-    def _exclude_filtered(self, solver, shape_of: np.ndarray, mine: set[int]) -> None:
-        """Exclude in MuJoCo's own pair table every pair of the plate's geoms that Newton filters.
+    def _shim_shape(self) -> int:
+        """The model's index of world 0's shim."""
+        labels = [str(s).rsplit("/", 1)[-1] for s in self._model.shape_label]
+        return labels.index(f"{self.spec.name}_shim")
 
-        Newton hands MuJoCo its filters as body excludes and contype masks. A shape on the world body (a one-world
-        build's static bed) has no body to exclude, and a scene past Newton's exact mask compile gets masks that may
-        let the pair collide: the plate then rests on the bed it was built not to touch.
+    def _set_obstacles(self) -> None:
+        """The shapes the sheet may touch in each world, each one's geometry in its own frame, for :func:`_stage`.
+
+        A colliding shape off the plate is a candidate, unless it is a moving body's built before the plate other than a
+        finger's (the rest of the arm: those it never touches). A fixed one built before it that touches the plate where it
+        stands (the bed, the posts at its edge) is what the shell's bed plane stands for, and is left out; a finger's presses
+        through its pad's give where the pair does not hold the sheet.
         """
-        geoms = np.flatnonzero(shape_of >= 0)
-        is_mine = np.isin(shape_of[geoms], list(mine))
-        a, b = np.meshgrid(geoms[is_mine], geoms[~is_mine], indexing="ij")
-        pairs = np.sort(np.stack([a.ravel(), b.ravel()], axis=1), axis=1)
-        pairs = pairs[self._model.shape_collision_filter_mask(shape_of[pairs].astype(np.int64))]
-        mjm = solver.mjw_model
-        for table, ids in ((mjm.nxn_geom_pair, mjm.nxn_pairid), (mjm.nxn_geom_pair_filtered, mjm.nxn_pairid_filtered)):
-            at = {tuple(p): k for k, p in enumerate(table.numpy().tolist())}
-            rows = [at[p] for p in map(tuple, pairs.tolist()) if p in at]
-            if rows:
-                pid = ids.numpy()
-                pid[rows, 0] = -2  # MuJoCo Warp's excluded contact; a collision sensor's column is left alone
-                ids.assign(pid)
+        import newton
 
-    def _model_shapes(self) -> np.ndarray:
-        model = self._model
-        body = np.asarray(model.shape_body.numpy())
-        return np.flatnonzero(body == self.body)
+        model, nw, bpw, dev = self._model, self._nw, self._bpw, self._device
+        body_of = model.shape_body.numpy()
+        world_of = model.shape_world.numpy()
+        flags = model.shape_flags.numpy()
+        types = model.shape_type.numpy()
+        scale = model.shape_scale.numpy()
+        fixed = _fixed_bodies(model)
+        body_q = model.body_q.numpy()
+        shape_tf = model.shape_transform.numpy()
+        rects = self.spec.plate.rectangles
+        top = 0.5 * self.spec.plate.contact_thickness + BED_REACH
+        under = (
+            np.array([min(r[0] for r in rects) - BED_REACH, min(r[2] for r in rects) - BED_REACH, -1.0e3]),
+            np.array([max(r[1] for r in rects) + BED_REACH, max(r[3] for r in rects) + BED_REACH, top]),
+        )
+        collide = (flags & int(newton.ShapeFlags.COLLIDE_SHAPES)) != 0
+        shim = self._shim_shape()  # built once, on world 0's first finger: MuJoCo copies it to every world
+        fingers = {b + w * bpw for b in self._finger_bodies for w in range(nw)}
+        first_shape = {w: int(np.flatnonzero(world_of == w)[0]) for w in range(nw) if (world_of == w).any()}
+        rows, first, skipped = [], [0], set()
+        for w in range(nw):
+            cands = [
+                int(s)
+                for s in np.flatnonzero(collide & ((world_of == w) | (world_of == -1)))
+                if int(body_of[s]) != self.body + w * bpw and int(s) != shim
+            ]
+            for s in cands:
+                b = int(body_of[s])
+                still = b < 0 or bool(fixed[b])
+                finger = b in fingers
+                before = int(world_of[s]) == -1 or int(s) - first_shape[w] < self._shape_mark
+                if before and not still and not finger:
+                    continue
+                geometry = _shape_geometry(int(types[s]), scale[s], model.shape_source[s])
+                if geometry is None:
+                    skipped.add(int(types[s]))
+                    continue
+                if before and not finger:
+                    pose = _compose(body_q[b], shape_tf[s]) if b >= 0 else shape_tf[s]
+                    if _touches(_relative(body_q[self.body + w * bpw], pose), geometry, under):
+                        continue
+                rows.append((int(s), b if not still else -1, GATE_FINGER if finger else GATE_ALWAYS, *geometry))
+            first.append(len(rows))
+        if skipped:
+            print(f"[rss] magnetic plate {self.name}: the sheet does not touch shapes of type {sorted(skipped)}")
+        planes = np.zeros((max(len(rows), 1), SH.MAX_PLANES, 4), np.float32)
+        for r, row in enumerate(rows):
+            planes[r, : len(row[5])] = row[5]
+        col = lambda k, dtype=np.float32: np.array([row[k] for row in rows] or [0], dtype)  # noqa: E731
+        vec = lambda k, n: np.array([row[k] for row in rows] or [np.zeros(n)], np.float32)  # noqa: E731
+        self._obstacles = {
+            "first": wp.array(np.array(first, np.int32), dtype=int, device=dev),
+            "shape": wp.array(col(0, np.int32), dtype=int, device=dev),
+            "owner": wp.array(col(1, np.int32), dtype=int, device=dev),
+            "gate": wp.array(col(2, np.int32), dtype=int, device=dev),
+            "kind": wp.array(col(3, np.int32), dtype=int, device=dev),
+            "nplanes": wp.array(np.array([len(row[5]) for row in rows] or [0], np.int32), dtype=int, device=dev),
+            "round": wp.array(vec(4, 2), dtype=wp.vec2, device=dev),
+            "planes": wp.array(planes, dtype=wp.vec4, device=dev),
+            "box_c": wp.array(vec(6, 3), dtype=wp.vec3, device=dev),
+            "box_h": wp.array(vec(7, 3), dtype=wp.vec3, device=dev),
+            "outline": wp.vec4(
+                min(r[0] for r in rects), max(r[1] for r in rects), min(r[2] for r in rects), max(r[3] for r in rects)
+            ),
+        }
 
     def reset(self, pipeline, episode, *, world: int = 0) -> None:
-        """Put this world's plate back on its seat at rest, its weld off, and start its FE and mode machine afresh."""
-        if self.coord_start < 0:
-            return
-        raw = self._episode_pose(episode)
-        pose = np.asarray(self._body_frame(self._placed(raw))[:7], dtype=np.float32)
-        c = self.worlds.coord(self.coord_start, world) if self.worlds is not None else self.coord_start
-        d = self.worlds.dof(self.dof_start, world) if self.worlds is not None else self.dof_start
-        for state in (pipeline.state_0, pipeline.state_1):
-            if state is None:
-                continue
-            state.joint_q[c : c + 7].assign(pose)
-            state.joint_qd[d : d + 6].zero_()
-        seat = self._seat.numpy()
-        seat[world] = pose
-        self._seat.assign(seat)
+        """Lay this world's sheet flat on the bed at rest, its pair open and its shim a speck."""
+        del pipeline, episode
         flags = np.zeros(self._nw, np.int32)
         flags[world] = 1
-        self.fe.reset(flags)
-        for arr, value in ((self.mode, 0), (self._runs, 0), (self._fresh, 0), (self._weld_on, -1), (self._beyond, 0)):
+        self.shell.reset(flags)
+        for arr, value in ((self._first, 1), (self._grip, 0.0), (self._faults, 0)):
             host = arr.numpy()
             host[world] = value
             arr.assign(host)
-        self._sync_welds()
+
+    def contacts(self) -> dict[str, np.ndarray]:
+        """Per world and staged shape, what the sheet put on it in the last physics step: ``shape`` (the model's shape
+        index, -1 past the staged ones), ``force`` (what its body took) [N], and ``pressed`` and ``pressed_moment`` (the
+        same, with that push's moment about the world's origin) [N, N m], in world axes."""
+        nobs = self.shell.nobs.numpy()
+        shape = self.obstacle_shape.numpy().copy()
+        shape[np.arange(SH.MAX_OBSTACLES)[None, :] >= nobs[:, None]] = -1
+        press = self.obstacle_press.numpy()
+        return {
+            "shape": shape,
+            "force": self.obstacle_force.numpy().copy(),
+            "pressed": press[..., :3].copy(),
+            "pressed_moment": press[..., 3:].copy(),
+        }
+
+    def sheet(self) -> np.ndarray:
+        """Per world, where the sheet's nodes stand in the world, ``(worlds, nodes, 3)`` [m], in the order of the grid's
+        nodes (:attr:`~robosimstudio_materials.magnetic_plate.grid.PlateGrid.exists`, row by row)."""
+        grid = self.shell.grid
+        nodes = self.shell.positions().reshape(self._nw, -1, 3)[:, grid.exists.ravel()]
+        bq = self.pipeline.state_0.body_q.numpy()
+        out = np.empty_like(nodes)
+        for world in range(self._nw):
+            r, t = _compose(bq[self.body + world * self._bpw], np.array([0, 0, 0, 0, 0, 0, 1.0]))
+            out[world] = nodes[world] @ r.T + t
+        return out
+
+    def pose(self) -> tuple[np.ndarray, np.ndarray]:
+        """Per world, where the sheet is as a rigid body: its mass centre in the world ``(worlds, 3)`` and the rotation (xyzw,
+        ``(worlds, 4)``) that best carries its resting nodes onto where they are (a bent sheet's mean attitude)."""
+        from scipy.spatial.transform import Rotation
+
+        grid = self.shell.grid
+        keep = grid.exists.ravel()
+        rest = self.shell.rest.reshape(-1, 3)[keep]
+        cur = self.shell.positions().reshape(self._nw, -1, 3)[:, keep]
+        bq = self.pipeline.state_0.body_q.numpy().reshape(self._nw, self._bpw, 7)[:, self.body]
+        pos, quat = np.empty((self._nw, 3)), np.empty((self._nw, 4))
+        rest0 = rest - rest.mean(0)
+        for w in range(self._nw):
+            c0 = cur[w] - cur[w].mean(0)
+            u, _, vt = np.linalg.svd(c0.T @ rest0)
+            d = np.sign(np.linalg.det(u @ vt))
+            r = u @ np.diag([1.0, 1.0, d]) @ vt
+            rb = Rotation.from_quat(bq[w, 3:7])
+            pos[w] = rb.apply(cur[w].mean(0)) + bq[w, :3]
+            quat[w] = (rb * Rotation.from_matrix(r)).as_quat()
+        return pos, quat
 
     def readings(self) -> dict[str, np.ndarray]:
-        out = self.fe.out.numpy()
+        out = self.shell.out.numpy().reshape(self._nw, SH.N_OUT)
+        held = out[:, SH.OUT_HELD_AREA] > 1.0e-9
+        on_bed = out[:, SH.OUT_ATTACHED] > MIN_ATTACHED
+        phase = np.where(held, np.where(on_bed, HELD_ON_BED, CARRIED), np.where(on_bed, ON_BED, FREE))
         return {
-            "mode": self.mode.numpy().copy(),
-            "force": out[:, FE.OUT_FZ].copy(),
-            "torque_x": out[:, FE.OUT_TAU_X].copy(),
-            "torque_y": out[:, FE.OUT_TAU_Y].copy(),
-            "attached_area": out[:, FE.OUT_ATTACHED].copy(),
-            "pull": out[:, FE.OUT_PULL].copy(),
-            "bed_load": out[:, FE.OUT_BED_LOAD].copy(),
-            "slope": out[:, FE.OUT_SLOPE].copy(),
+            "phase": phase.astype(np.int32),
             "grip": self._grip.numpy().copy(),
-            "slips": self._slips.numpy().copy(),
-            "beyond_model": self._beyond.numpy().copy(),
+            "held_area": out[:, SH.OUT_HELD_AREA].copy(),
+            "attached_area": out[:, SH.OUT_ATTACHED].copy(),
+            "pull": out[:, SH.OUT_PULL].copy(),
+            "bed_load": out[:, SH.OUT_BED_LOAD].copy(),
+            "lift": out[:, SH.OUT_ZMAX].copy(),
+            "contact": out[:, SH.OUT_CONTACT].copy(),
+            "crowded": self._crowded.numpy().copy(),
             "faults": self._faults.numpy().copy(),
+            "speed": out[:, SH.OUT_VMAX].copy(),
         }
