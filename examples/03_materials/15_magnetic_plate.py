@@ -5,13 +5,14 @@ A flexible steel plate lies on a magnetic bed with its front edge 12 mm over the
 (19.8 x 7.9 mm, 4 kg, driven in position, 235 N of grip each, like a servo gripper) close on the middle of
 that edge in world 0 and on a corner in world 1, then lift at 2 cm/s. The clip is world 0, rendered headless.
 
-The plate is a proxy body of the sheet's own 0.26 kg that the pads really touch (MuJoCo contacts with
-friction) and that a weld holds to the pad with the stronger touch once they pinch it, up to what the pinch's
-friction can carry; behind it a Kirchhoff plate on a 25 x 25 node grid, in its own frame, holds the contact patch,
-bends, and feels the bed's magnet through a per-cell pressure that falls off with the gap. Its normal force and
-torque go onto the proxy body, so what the pads feel is read off their contacts and the weld, the way a force sensor
-behind them would: this script prints that reading beside the finite elements' own, as ``F`` (the lift force) and
-``tau`` (the moment at a sensor 161.6 mm behind the pads) against the 100 N and 5 N m the real sensor can carry.
+The plate is its mesh, a sheet of 25 x 25 nodes that move freely in 3D at the steel's own mass (a Foppl-von
+Karman membrane that keeps its cells' area, and Kirchhoff bending), and nothing else: no rigid body stands in for it. The
+pads' two faces hold the cells they cover (the nodes at the pair's mid-plane, in the plane on bristle springs that
+stick up to the faces' friction on the grip force and slide past it), the magnet pulls each cell per its gap, and the
+bed and the pads hold up what they touch. What the sheet puts on the pads is read as a force sensor behind them
+would: its clamp on the pair and its press on the pads' faces outside it. This script prints ``F`` (the lift force)
+and ``tau`` (the moment at a sensor 161.6 mm behind the pads) against the 100 N and 5 N m the real sensor can
+carry.
 
 Every number about the plate and the magnet is a placeholder (``rss.magnetic_plate``'s docstring says
 which), chosen so the middle of the edge is out of reach of the sensor and a corner is within it.
@@ -26,6 +27,7 @@ import warp as wp
 
 import robosimstudio as rss
 from robosimstudio.core.schedule import Stage
+from robosimstudio_materials.magnetic_plate import PadFace
 
 SIDE, THICK = 0.257, 0.5e-3
 """The plate [m]."""
@@ -45,8 +47,8 @@ PAD_TOP_Z = BED_TOP + THICK + PAD_HALF[2] + OPEN_GAP
 PAD_BOTTOM_Z = BED_TOP - PAD_HALF[2] - OPEN_GAP
 """Where the pads start: each a gap off its face of the plate."""
 GRIP_FORCE = 235.0
-"""Force limit on each pad's closing drive [N]: a 2F-85's strongest grip (it grips at 20 to 235 N). The pinch resists a
-moment of this times the pad's 7.9 mm depth about the edge, 1.86 N m; past that the plate turns in the pads."""
+"""Force limit on each pad's closing drive [N]: a 2F-85's strongest grip (it grips at 20 to 235 N). The sheet turns
+about the pinch line, so the pinch carries the lift and the pull in the plane, not a moment about the edge."""
 LEVER = 0.1616
 """From the pads to the sensor [m], as in the finite-element reference."""
 LIFT_SPEED = 0.02
@@ -126,6 +128,8 @@ def _drive(
             f = fb
         om = wp.spatial_bottom(body_qd[b])
         qr = wp.transform_get_rotation(q)
+        if k == 1:  # the bottom pad stands turned over, so that both faces are alike in their own frames
+            qr = qr * wp.quat_inverse(wp.quat(1.0, 0.0, 0.0, 0.0))
         rv = wp.vec3(qr[0], qr[1], qr[2]) * (2.0 * wp.sign(qr[3]))
         tq = wp.vec3(0.0)
         for i in range(3):
@@ -136,125 +140,47 @@ def _drive(
         body_f[b] = body_f[b] + wp.spatial_vector(f, tq)
 
 
-@wp.kernel
-def _pad_wrench(
-    nacon: wp.array[int],
-    geom: wp.array[wp.vec2i],
-    worldid: wp.array[int],
-    pos: wp.array[wp.vec3],
-    force: wp.array[wp.spatial_vector],
-    is_pad: wp.array[int],
-    is_plate: wp.array[int],
-    body_q: wp.array[wp.transform],
-    top: int,
-    bot: int,
-    bpw: int,
-    total: wp.array2d[float],
-):
-    # One thread a contact; MuJoCo's force acts on the pair's second geom, the first takes it reversed. The sum
-    # is what the plate does to the pads, in world axes, about the pair's centre.
-    i = wp.tid()
-    if i >= nacon[0]:
-        return
-    g = geom[i]
-    if is_pad[g[0]] * is_plate[g[1]] + is_pad[g[1]] * is_plate[g[0]] == 0:
-        return
-    sv = force[i]
-    f = wp.vec3(sv[0], sv[1], sv[2])
-    if is_pad[g[0]] == 1:
-        f = -f  # now the force the plate puts on the pad, whichever geom the pad was
-    w = worldid[i]
-    c = 0.5 * (
-        wp.transform_get_translation(body_q[top + w * bpw]) + wp.transform_get_translation(body_q[bot + w * bpw])
-    )
-    m = wp.cross(pos[i] - c, f)
-    for k in range(3):
-        wp.atomic_add(total, w, k, f[k])
-        wp.atomic_add(total, w, 3 + k, m[k])
-
-
-@wp.kernel
-def _weld_wrench(
-    weld: wp.array2d[float],
-    body_q: wp.array[wp.transform],
-    top: int,
-    bot: int,
-    bpw: int,
-    total: wp.array2d[float],
-):
-    # The weld's share: what it puts on the plate, reversed, at its anchor, about the pair's centre.
-    w = wp.tid()
-    f = -wp.vec3(weld[w, 0], weld[w, 1], weld[w, 2])
-    a = wp.vec3(weld[w, 6], weld[w, 7], weld[w, 8])
-    c = 0.5 * (
-        wp.transform_get_translation(body_q[top + w * bpw]) + wp.transform_get_translation(body_q[bot + w * bpw])
-    )
-    m = wp.cross(a - c, f) - wp.vec3(weld[w, 3], weld[w, 4], weld[w, 5])
-    for k in range(3):
-        total[w, k] = total[w, k] + f[k]
-        total[w, 3 + k] = total[w, 3 + k] + m[k]
-
-
 class PadDrive:
-    """The two pads' drive and the force sensor behind them (their contacts with the plate and the weld), as stages of
-    the scene's own schedule."""
+    """The two pads' drive and the force sensor behind them (the sheet's clamp on the pair and its press on the pads'
+    faces), as a stage of the scene's own schedule."""
 
     def __init__(self, sim, where: np.ndarray, tilt_stiffness: float = 1000.0) -> None:
-        import mujoco_warp as mjw
-
-        self.mjw = mjw
         self.sim = sim
         self.nw = len(where)
-        pipe, scene = sim.pipeline, sim.scene
+        pipe = sim.pipeline
         self.device = pipe.model.device
-        top, bot = sim.handles.objects["pad_top"].body, sim.handles.objects["pad_bottom"].body
-        self.top, self.bot = int(top), int(bot)
+        self.top, self.bot = int(sim.handles.objects["pad_top"].body), int(sim.handles.objects["pad_bottom"].body)
         self.plate = sim["plate"].entity
         self.bpw = int(self.plate._bpw)
         self.where = wp.array(where.astype(np.float32), dtype=float, device=self.device)
         self._place_pads(where)
         self.clock = wp.zeros(self.nw, dtype=float, device=self.device)
         self.tilt = float(tilt_stiffness)
-        self.solver = scene.program.mujoco_solver
-        shapes = self.solver.mjc_geom_to_newton_shape.numpy()[0]
         body_of = pipe.model.shape_body.numpy()
-        pad_bodies = {self.top, self.bot}
-        self.is_pad = wp.array(
-            [1 if s >= 0 and int(body_of[s]) in pad_bodies else 0 for s in shapes], dtype=int, device=self.device
-        )
-        self.is_plate = wp.array(
-            [1 if s >= 0 and int(body_of[s]) == self.plate.body else 0 for s in shapes], dtype=int, device=self.device
-        )
-        data = self.solver.mjw_data
-        cap = int(data.contact.geom.shape[0])
-        self.ids = wp.array(np.arange(cap, dtype=np.int32), dtype=int, device=self.device)
-        self.cforce = wp.zeros(cap, dtype=wp.spatial_vector, device=self.device)
-        self.total = wp.zeros((self.nw, 6), dtype=float, device=self.device)
-        self.count = 0
-        self.plate_z = float(self.plate._seat.numpy()[0, 2])
+        every_pad = {b + w * self.bpw for w in range(self.nw) for b in (self.top, self.bot)}
+        self.pad_shapes = np.isin(body_of, list(every_pad))
+        """Per model shape: whether it is a pad's, in any world."""
+        self.plate_z = BED_TOP + 0.5 * THICK
         self.plate_y = PAD_Y
         pipe.schedule.add(Stage(name="pad-drive", fn=self._drive_stage, phase="rigid_force"))
-        pipe.schedule.add(Stage(name="pad-sensor", fn=self._sensor_stage, phase="post_solve"))
         pipe.invalidate_graph()
 
     def _place_pads(self, where: np.ndarray) -> None:
-        """Stand every world's plate on its seat and its pads over its x, at rest, in both state buffers.
+        """Stand every world's pads over its x, at rest, in both state buffers.
 
         The build's settling steps ran before the drive existed, so the pads have fallen from where they were put.
         """
         pipe = self.sim.pipeline
-        for w in range(len(where)):
-            self.plate.reset(pipe, None, world=w)
         worlds = self.sim.scene.worlds
         cstride = worlds.coords_per_world if worlds is not None else 0
         dstride = worlds.dofs_per_world if worlds is not None else 0
-        rest = {"pad_top": PAD_TOP_Z, "pad_bottom": PAD_BOTTOM_Z}
+        rest = {"pad_top": (PAD_TOP_Z, (0.0, 0.0, 0.0, 1.0)), "pad_bottom": (PAD_BOTTOM_Z, (1.0, 0.0, 0.0, 0.0))}
         for state in (pipe.state_0, pipe.state_1):
             q, jq, jqd = state.body_q.numpy(), state.joint_q.numpy(), state.joint_qd.numpy()
-            for name, z in rest.items():
+            for name, (z, quat) in rest.items():
                 ref = self.sim.handles.objects[name]
                 for w, x in enumerate(where):
-                    pose = np.array([x, PAD_Y, z, 0.0, 0.0, 0.0, 1.0], np.float32)
+                    pose = np.array([x, PAD_Y, z, *quat], np.float32)
                     q[int(ref.body) + w * self.bpw] = pose
                     jq[int(ref.coord_start) + w * cstride : int(ref.coord_start) + w * cstride + 7] = pose
                     d = self._dof_of(int(ref.body)) + w * dstride
@@ -282,36 +208,35 @@ class PadDrive:
             ],
         )  # fmt: skip
 
-    def _sensor_stage(self, state, dt) -> None:
-        del dt
-        data = self.solver.mjw_data
-        with wp.ScopedDevice(self.device):
-            self.mjw.contact_force(self.solver.mjw_model, data, self.ids, True, self.cforce)
-        wp.launch(
-            _pad_wrench,
-            dim=len(self.ids),
-            device=self.device,
-            inputs=[
-                data.nacon, data.contact.geom, data.contact.worldid, data.contact.pos, self.cforce, self.is_pad,
-                self.is_plate, state.body_q, self.top, self.bot, self.bpw, self.total,
-            ],
-        )  # fmt: skip
-        wp.launch(
-            _weld_wrench, dim=self.nw, device=self.device,
-            inputs=[self.plate.weld, state.body_q, self.top, self.bot, self.bpw, self.total],
-        )  # fmt: skip
-
-    def read(self, substeps: int) -> np.ndarray:
-        """The pads' wrench from the plate over the last control step, ``(worlds, 6)``: force, then moment [N, N m]."""
-        out = self.total.numpy() / substeps
-        self.total.zero_()
+    def wrench(self) -> np.ndarray:
+        """What the sheet puts on the pads as of the last physics step, ``(worlds, 6)``: force then moment about the pair's
+        centre [N, N m], the way a force sensor behind them reads it: the sheet's clamp on the pair and its press on the
+        faces outside it."""
+        plate = self.plate
+        clamp, press = plate.clamp.numpy(), plate.contacts()
+        out = np.zeros((self.nw, 6))
+        for w in range(self.nw):
+            f, m, centre = clamp[w, 0:3], clamp[w, 3:6], clamp[w, 6:9]
+            shape = press["shape"][w]
+            on_pad = (shape >= 0) & self.pad_shapes[np.maximum(shape, 0)]
+            fp = press["pressed"][w][on_pad].sum(axis=0)
+            mp = press["pressed_moment"][w][on_pad].sum(axis=0) - np.cross(centre, fp)
+            out[w] = np.r_[f + fp, m + mp]
         return out
 
 
 def build(num_worlds: int = 2):
     """The scene: a bed, the plate on it, two pads at its front edge, one pair a world."""
     plate = rss.magnetic_plate(
-        name="plate", at=(0.0, 0.0, BED_TOP + 0.5 * THICK), friction=1.0, fingers=("pad_top", "pad_bottom")
+        name="plate",
+        at=(0.0, 0.0, BED_TOP + 0.5 * THICK),
+        fingers=("pad_top", "pad_bottom"),
+        pad_face=PadFace(
+            centre=(0.0, 0.0, -PAD_HALF[2]),
+            normal=(0.0, 0.0, -1.0),
+            along=(0.0, 1.0, 0.0),
+            half=(PAD_HALF[1], PAD_HALF[0]),
+        ),
     )
     bed_half_y = 0.5 * SIDE - 0.5 * OVERHANG
     scene = rss.Scene(cell="void", physics=rss.MUJOCO_500HZ, name="magnetic_plate")
@@ -319,12 +244,16 @@ def build(num_worlds: int = 2):
         rss.slab(name="bed", half=(0.5 * SIDE, bed_half_y, 0.5 * BED_TOP), at=(0.0, 0.5 * OVERHANG, 0.5 * BED_TOP))
     )
     scene.add(plate)
-    for name, z in (("pad_top", PAD_TOP_Z), ("pad_bottom", PAD_BOTTOM_Z)):
+    for name, z, quat in (
+        ("pad_top", PAD_TOP_Z, (0.0, 0.0, 0.0, 1.0)),
+        ("pad_bottom", PAD_BOTTOM_Z, (1.0, 0.0, 0.0, 0.0)),
+    ):
         scene.add(
             rss.box(
                 name=name,
                 half=PAD_HALF,
                 at=(0.0, PAD_Y, z),
+                quat=quat,
                 mass=PAD_MASS,
                 friction=1.0,
                 contact_gap=2.0e-4,
@@ -335,35 +264,25 @@ def build(num_worlds: int = 2):
 
 
 def main(tilt_stiffness: float = 1000.0, steps: int | None = None) -> None:
-    from scipy.spatial.transform import Rotation
-
     sim = build(2)
     where = np.array([0.0, -0.5 * SIDE + PAD_HALF[0] + 0.001])  # the middle of the front edge, a corner
     drive = PadDrive(sim, where, tilt_stiffness)
     substeps = int(sim.pipeline.substeps)
     total = CLOSE_TIME + DWELL_TIME + 0.02 / LIFT_SPEED + 0.1
     steps = steps or int(total / (substeps * 2e-3))
-    print(" t[s]   world  mode  lift[mm]  F_pads[N]  F_fe[N]  tau_h_pads[Nm]  tau_h_fe[Nm]")
+    print(" t[s]   world  phase  lift[mm]  F[N]  tau_h[Nm]")
     plate = sim["plate"].entity
     for k in range(steps):
         sim.run(1)
-        pw = drive.read(substeps)
         if k % 5:
             continue
         rd = plate.readings()
-        q = sim.pipeline.state_0.body_q.numpy().reshape(2, -1, 7)
+        pw = drive.wrench()
         for w in range(2):
-            z = q[w, plate.body, 2] - drive.plate_z
-            # the elements' force and moments on the plate, moved to the pads' centre, in world axes
-            turn = Rotation.from_quat(q[w, plate.body, 3:])
-            f = turn.apply([0.0, 0.0, rd["force"][w]])
-            centre = 0.5 * (q[w, drive.top, :3] + q[w, drive.bot, :3])
-            m = turn.apply([rd["torque_x"][w], rd["torque_y"][w], 0.0]) + np.cross(q[w, plate.body, :3] - centre, f)
-            f_pads, f_fe = -pw[w, 2], -f[2]
+            f = -pw[w, 2]
             tau = float(np.hypot(-pw[w, 2] * LEVER - pw[w, 3], pw[w, 4]))
-            tau_fe = float(np.hypot(-f[2] * LEVER - m[0], m[1]))
             print(
-                f"{(k + 1) * substeps * 2e-3:5.2f}  {w:5d}  {int(rd['mode'][w]):4d}  {1e3 * z:8.2f}  {f_pads:9.2f}  {f_fe:7.2f}  {tau:14.2f}  {tau_fe:12.2f}"
+                f"{(k + 1) * substeps * 2e-3:5.2f}  {w:5d}  {int(rd['phase'][w]):5d}  {1e3 * rd['lift'][w]:8.2f}  {f:6.2f}  {tau:9.2f}"
             )
 
 
