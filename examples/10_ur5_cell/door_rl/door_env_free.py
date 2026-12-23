@@ -87,7 +87,7 @@ RAND_START_NOISE = 0.05
 # that cannot be counted on.
 HANDLE_LOCAL = np.array(
     [
-        printer_door.GLASS_PROUD + printer_door.GLASS[0] + printer_door.HANDLE_STANDOFF,
+        printer_door.HANDLE_X,
         printer_door.HANDLE_Y,
         printer_door.HANDLE_Z0 + printer_door.HANDLE_H / 2,
     ]
@@ -99,6 +99,22 @@ CAM_HALF_TAN = (320.0 / 607.3, 240.0 / 607.2)
 """Half its colour image's width and height over the focal length: a 56 x 43 degree view."""
 CAM_DROP = 0.10
 """The share of looks that find nothing even with the handle in view (glare, blur, the fingers)."""
+CAM_PX = (320.0 / CAM_HALF_TAN[0], 240.0 / CAM_HALF_TAN[1], 320.0, 240.0)
+"""The colour image's focal lengths and centre [px] (fx, fy, cx, cy); it is 640 x 480."""
+WRIST_FINGERS = {
+    "open": ((0, 350), (30, 330), (90, 304), (165.9, 314), (166, 400), (230, 452), (470, 452), (489.9, 400), (490, 300),
+             (612, 304), (640, 330)),
+    "closed": ((0, 466), (60, 432), (185, 366), (235.9, 366), (236, 284), (395, 284), (395.1, 362), (440, 362), (560, 402),
+               (640, 440)),
+}  # fmt: skip
+"""``finger_mask``: where the 2F-85's fingers block the wrist camera's image, open and closed: in each column the image is
+blocked below this line (pixel x, y, by x), traced on the median of the real D415's frames of the 2026-12-11 door runs."""
+LOOK_CONE_DEG = math.degrees(math.atan(min(CAM_HALF_TAN))) - 1.0
+"""``look_points``: the handle within this of the wrist camera's axis [deg] is inside its image."""
+LOOK_FROM_DEG = 45.0
+"""``look_points``: the handle this far off the wrist camera's axis [deg], or further, earns nothing."""
+LOOK_FAR = 1.60
+"""``look_points``: the handle this far from the wrist camera [m] earns nothing."""
 AGE_MAX = 3.0
 """The look's age is told up to this [s]."""
 PROX_REACH = 0.25
@@ -115,10 +131,23 @@ worlds (``make_casing_starts.py``); those it could not repair are left out."""
 DEMO_CASING_FILE = E.HERE / "demo_clean_states_casing.npz"
 """``casing_starts``: the clean demo's states (``clean_demo.py``), the part-way starts among them checked and repaired
 for the casings; part-way starts are drawn from its ``valid`` rows alone (``make_casing_starts.py``)."""
+DEMOS_DIR = E.HERE / "demos_1217"
+"""``demo``: the recorded demos (``demo_from_episode.py``): ``<name>.npz`` and ``<name>_states.npz``."""
+DEMO_START_FROM_S = 2.0
+"""``demo``: a part-way start is drawn from this far into the demo [s] (the first seconds are the start pose, which a fresh
+start already is) ..."""
+DEMO_OPEN_END_DEG, DEMO_CLOSE_END_DEG = 80.0, 5.0
+"""... to the step the door first passes 80 degrees (an open demo) or first comes down to 5 (a close demo): past those it is
+the retreat, which starts nothing the episode could still finish."""
 RELEASE_START = 3
 """``start_kind`` of an episode that starts from :data:`RELEASE_FILE` (0 afresh, 1 part-way along the demo, 2 scattered)."""
 CLOSE_START = 4
 """``start_kind`` of an episode that starts from :data:`CLOSE_FILE` (the opener's hand-over)."""
+AFTER_FILE = E.HERE / "starts_after.npz"
+"""``close_after_share``: closing states the step the fingertip is first out with the door shut, the cameras not yet having
+confirmed it (``make_after_starts.py``)."""
+AFTER_START = 5
+"""``start_kind`` of an episode that starts from :data:`AFTER_FILE` (the door shut, the fingertip out)."""
 GRIP_RANGE = (0.3, 1.0)
 """Each episode's gripper strength, a multiple of its servo's gains (uniform)."""
 SLIP_P = 0.3
@@ -196,6 +225,12 @@ ARM_CAPSULES = ((1, 2, 0.065), (2, 3, 0.055), (3, 4, 0.05), (4, 5, 0.05), (5, 6,
 their radii [m] -- the upper arm, the forearm, the wrists, and the tool stack out to the fingertips."""
 AWARE_OBS = 29
 AWARE_CRITIC = 2
+ABS_OBS = 75
+"""``abs_obs``: the actor's input as absolute quantities, positions in ``base`` [m]: the joints (6) and their speeds (6, rad/s), the
+hand (3) and its x and y axes (6), ``handle_seen`` (3), the target (3) and its x and y axes (6), the wrench (6), its peaks over the
+last step (2), the running peak (1), the gripper's command (1) and closure (1), the last action (7), the printer's turn seen (1),
+``handle_live`` (3), the door's angle seen (1), the door glass's middle at that angle about the printer known (3), the sighting's
+age (1), and five points on the arm (15: the TCP, the flange, the wrist, the middle of the forearm, the elbow)."""
 
 # ``ring_scale`` / ``start_spread`` (v9): the robot in the middle of the table, the printer anywhere around it. The UR5,
 # gravity, the tool and the wrist camera are symmetric about base z, so the printer's azimuth is a frame change at
@@ -323,17 +358,37 @@ class FreeDoorFleet(DoorFleet):
         upeak_cap: float = 0.0,
         close: bool = False,
         close_start_share: float = 0.0,
+        close_after_share: float = 0.0,
         close_door_max: float = CLOSE_DOOR_RANGE[1],
         shut_input: bool = False,
+        abs_obs: bool = False,
+        closed_deg: float = E.SHUT_DEG,
+        confirm_sightings: int = 0,
+        confirm_deg: float | None = None,
+        step_points: float = 0.0,
+        shut_points: float = 0.0,
+        look_points: float = 0.0,
+        press_free_n: float = E.DOOR_FREE_N,
+        press_points: float = 0.0,
+        press_pay_n: tuple[float, float] = E.PRESS_BAND_N,
+        wrist_near: float = CAM_RANGE[0],
+        finger_mask: bool = False,
+        demo: str | None = None,
     ) -> None:
         if shut_input and not close:
             raise ValueError("shut_input needs close")
         if casing_foam and not tip_casing:
             raise ValueError("casing_foam needs tip_casing")
-        if close and (release or release_start_share > 0 or demo_start_share > 0 or scatter_share > 0):
+        if demo is not None and not demo.startswith(("open", "close")):
+            raise ValueError(f"demo {demo!r} is neither an open nor a close demo (its name starts with open or close)")
+        if demo is not None and demo.startswith("close") != bool(close):
+            raise ValueError(f"demo {demo!r} does not match close={close}")
+        if close and (
+            release or release_start_share > 0 or (demo_start_share > 0 and demo is None) or scatter_share > 0
+        ):
             raise ValueError(
-                "close starts are fresh (the door open to a random angle) or from the opener's hand-over: "
-                "no release, release starts, demo starts or scattered starts"
+                "close starts are fresh (the door open to a random angle), from the opener's hand-over or, with a close "
+                "demo, part-way along it: no release, release starts, scattered starts or the clean demo's"
             )
         if not 0.0 <= close_start_share <= 1.0 or (close_start_share > 0 and not close):
             raise ValueError(f"close_start_share {close_start_share} is outside [0, 1], or close is off")
@@ -383,6 +438,13 @@ class FreeDoorFleet(DoorFleet):
         if self.shut_input:
             self.OBS_DIM += 1
             self.CRITIC_DIM += 1
+        self.abs_obs = bool(abs_obs)
+        """The actor's input as absolute positions (:data:`ABS_OBS`) in place of the hand-relative ones and the
+        distances to the printer; the critic's input is the relative form's, as before."""
+        if self.abs_obs:
+            if not (self.aware and self.place_obs) or self.shut_input:
+                raise ValueError("abs_obs needs aware and place_obs, and not shut_input")
+            self.OBS_DIM = ABS_OBS
         self._shut_rng = np.random.default_rng(seed + 32452843)
         """Draws which episodes read the switch one step late, apart from ``rng`` so that off it takes nothing."""
         self._shut_lag = np.zeros(num_worlds, dtype=bool)
@@ -415,6 +477,12 @@ class FreeDoorFleet(DoorFleet):
         self.close_door_max = float(close_door_max)
         """``close``: the most a fresh start's door is open [deg] (:data:`CLOSE_DOOR_RANGE`'s upper end by default)."""
         self.close_starts = dict(np.load(CLOSE_FILE)) if self.close_start_share > 0 else None
+        if not 0.0 <= close_after_share <= 1.0 or (close_after_share > 0 and not close):
+            raise ValueError(f"close_after_share {close_after_share} is outside [0, 1], or close is off")
+        self.close_after_share = float(close_after_share)
+        """``close``: the share of episodes that start with the door shut and the fingertip out (:data:`AFTER_FILE`), so that
+        only the look and the finish are left; the hand-over's share is of the rest."""
+        self.after_starts = dict(np.load(AFTER_FILE)) if self.close_after_share > 0 else None
         self._door_rng = np.random.default_rng(seed + 15485863)
         """``close``: the fresh starts' door angles, apart from ``rng``."""
         self._ring_rng = np.random.default_rng(seed + 104729)
@@ -425,7 +493,12 @@ class FreeDoorFleet(DoorFleet):
         self.start_noise = RAND_START_NOISE if self.rand else START_NOISE
         self.handle_noise = RAND_HANDLE_NOISE if self.rand else HANDLE_NOISE
         self.yaw_noise = RAND_YAW_NOISE if self.rand else YAW_NOISE
-        clean = np.load(DEMO_CASING_FILE if self.casing_starts else E.HERE / "demo_clean_states.npz")
+        self.demo_name = demo
+        """The recorded demo the expert and the part-way starts use (``demos_1217/<name>_states.npz``); None is the clean demo."""
+        if demo is not None:
+            clean = np.load(DEMOS_DIR / f"{demo}_states.npz")
+        else:
+            clean = np.load(DEMO_CASING_FILE if self.casing_starts else E.HERE / "demo_clean_states.npz")
         self.clean_t = clean["t"]
         self.clean_q = clean["joint_q"]
         self.clean_qd = clean["joint_qd"]
@@ -460,7 +533,26 @@ class FreeDoorFleet(DoorFleet):
             casing_foam=casing_foam,
             upeak_cap=upeak_cap,
             close=close,
+            closed_deg=closed_deg,
+            confirm_sightings=confirm_sightings,
+            confirm_deg=confirm_deg,
+            step_points=step_points,
+            shut_points=shut_points,
+            look_points=look_points,
+            press_free_n=press_free_n,
+            press_points=press_points,
+            press_pay_n=press_pay_n,
         )
+        if (self.confirm_sightings > 0 or self.look_points > 0) and not self.aware:
+            raise ValueError("confirm_sightings and look_points need aware (the cameras)")
+        if not 0.05 <= wrist_near < CAM_RANGE[1]:
+            raise ValueError(f"wrist_near {wrist_near} is outside [0.05, {CAM_RANGE[1]})")
+        self.wrist_near = float(wrist_near)
+        """The nearest the wrist camera finds the handle [m, along its view]; :data:`CAM_RANGE`'s by default. The real
+        detector found it down to 0.17 m, the fingertip at the handle (the 2026-12-11 door runs)."""
+        self.finger_mask = bool(finger_mask)
+        """The wrist camera misses the handle where the gripper's fingers block its image (:data:`WRIST_FINGERS`)."""
+        self._finger_line = {k: np.interp(np.arange(640), *np.array(v).T) for k, v in WRIST_FINGERS.items()}
         n = self.n
         self.d0 = D_REF
         self.q_tgt = np.zeros((n, 6))
@@ -478,10 +570,19 @@ class FreeDoorFleet(DoorFleet):
         self.vgain = np.ones(n)
         """Each world's gain on the commanded hand speed (``rand``)."""
         k_lo, k_hi = int(8.0 / CTRL_DT), len(self.clean_t) - int(5.0 / CTRL_DT)
+        if demo is not None:
+            k_lo = int(DEMO_START_FROM_S / CTRL_DT)
+            deg = self.clean_door
+            past = (
+                deg >= DEMO_OPEN_END_DEG
+                if not close
+                else (np.arange(len(deg)) > np.argmax(deg)) & (deg <= DEMO_CLOSE_END_DEG)
+            )
+            k_hi = int(np.argmax(past)) if past.any() else len(deg)
         self._demo_range = (k_lo, k_hi)
         self._demo_ks = np.arange(k_lo, k_hi)
         """The clean demo's rows a part-way start is drawn from: the range, or its valid rows (``casing_starts``)."""
-        if self.casing_starts:
+        if (self.casing_starts or demo is not None) and "valid" in clean:
             self._demo_ks = self._demo_ks[clean["valid"][k_lo:k_hi]]
         from cell import T_FLANGE_CAM
 
@@ -492,6 +593,8 @@ class FreeDoorFleet(DoorFleet):
         """How long ago that was [s]."""
         self._cam_meas = self.handle_seen.copy()
         self._cam_ok = np.zeros(n, dtype=bool)
+        self._cam_door = np.zeros(n)
+        """The door's true angle when the look in flight (``_cam_meas``) was taken [deg]."""
         self.start_kind = np.zeros(n, dtype=int)
         self.start_sub = np.full(n, -1)
         """For a scattered start, its kind in the library (0 outside the edge, 1 behind the glass, 2 beside the
@@ -507,7 +610,11 @@ class FreeDoorFleet(DoorFleet):
             self.clean_qd = fit(self.clean_qd, self.dpw, self.handle_spin_dof)
             if self.scatter is not None:
                 self.scatter["joint_q"] = fit(self.scatter["joint_q"], self.cpw, self.handle_spin)
-        for starts, file in ((self.release_starts, RELEASE_FILE), (self.close_starts, CLOSE_FILE)):
+        for starts, file in (
+            (self.release_starts, RELEASE_FILE),
+            (self.close_starts, CLOSE_FILE),
+            (self.after_starts, AFTER_FILE),
+        ):
             if starts is not None:
                 for name, width in (("joint_q", self.cpw), ("joint_qd", self.dpw)):
                     if starts[name].shape[1] != width:
@@ -598,6 +705,12 @@ class FreeDoorFleet(DoorFleet):
             rs = self._rs_rng.random(k_n) < share
             rj = self._rs_rng.integers(0, len(saved["door_deg"]), size=k_n)
             place[rs] = saved["place"][rj[rs]]
+        ra = np.zeros(k_n, dtype=bool)
+        if self.after_starts is not None:  # the door shut and the fingertip out, the printer where it stood
+            ra = self._rs_rng.random(k_n) < self.close_after_share
+            rs &= ~ra
+            ja = self._rs_rng.integers(0, len(self.after_starts["door_deg"]), size=k_n)
+            place[ra] = self.after_starts["place"][ja[ra]]
         self.place_printer(worlds, place)
         ray = printer_door.placement()[0][:2]
         self.ep_radial[worlds] = place[:, :2] @ (ray / np.linalg.norm(ray))
@@ -644,9 +757,9 @@ class FreeDoorFleet(DoorFleet):
         u = self.rng.random(k_n)
         # (the release starts take their share first; the others' thresholds are over what is left)
         left = max(1.0 - share, 1e-9)
-        part_way = (u < self.demo_start_share / left) & ~rs
+        part_way = (u < self.demo_start_share / left) & ~(rs | ra)
         scattered = (
-            (~part_way) & (u < (self.demo_start_share + self.scatter_share) / left) & ~rs
+            (~part_way) & (u < (self.demo_start_share + self.scatter_share) / left) & ~(rs | ra)
             if self.scatter is not None
             else np.zeros(k_n, dtype=bool)
         )
@@ -676,6 +789,14 @@ class FreeDoorFleet(DoorFleet):
             g0[r] = saved["g"][rj[r]]
             door0[r] = saved["door_deg"][rj[r]]
             vel[r] = saved["joint_qd"][rj[r]]
+        if ra.any():
+            r = np.flatnonzero(ra)
+            rows[r] = self.after_starts["joint_q"][ja[r]]
+            q_arm[r] = rows[r][:, self.arm]
+            q_cmd[r] = self.after_starts["q_cmd"][ja[r]]
+            g0[r] = self.after_starts["g"][ja[r]]
+            door0[r] = self.after_starts["door_deg"][ja[r]]
+            vel[r] = self.after_starts["joint_qd"][ja[r]]
         # A start at the door has the arm moved along with the printer (by IK on the TCP: the tool is where
         # it was against the door). Where the IK falls short, the world starts afresh.
         held = np.flatnonzero(part_way | scattered)
@@ -694,7 +815,7 @@ class FreeDoorFleet(DoorFleet):
             rows[bad] = self.clean_q[0]
             q_arm[bad] = self.clean_q[0][self.arm]
             g0[bad], door0[bad], vel[bad] = 0.0, 0.0, 0.0
-        fresh = ~(part_way | scattered | rs)
+        fresh = ~(part_way | scattered | rs | ra)
         q_arm[fresh] += self.rng.normal(0.0, self.start_noise, (int(fresh.sum()), 6))
         self.ep_pan[worlds] = 0.0
         self.ep_fell_back[worlds] = False
@@ -719,12 +840,16 @@ class FreeDoorFleet(DoorFleet):
         self._write_state(jq, jqd)
         self.start_k[worlds] = ks
         self.start_kind[worlds] = np.where(
-            rs, CLOSE_START if self.close else RELEASE_START, np.where(part_way, 1, np.where(scattered, 2, 0))
+            ra,
+            AFTER_START,
+            np.where(
+                rs, CLOSE_START if self.close else RELEASE_START, np.where(part_way, 1, np.where(scattered, 2, 0))
+            ),
         )
         self.start_sub[worlds] = np.where(scattered, self.scatter["kind"][js] if self.scatter is not None else -1, -1)
         q = q_arm
         # A start at the door keeps its own target: the hand pressing where the replay (or the hold) pressed.
-        q_tgt = np.where((part_way | scattered | rs)[:, None], q_cmd, q)
+        q_tgt = np.where((part_way | scattered | rs | ra)[:, None], q_cmd, q)
         self.q_tgt[worlds] = q_tgt
         self.q_prev_tgt[worlds] = q_tgt
         p, R = tcp_pose(q_tgt)
@@ -791,6 +916,17 @@ class FreeDoorFleet(DoorFleet):
             self.slam_dps[worlds] = np.nan
             self.slam_peak_dps[worlds] = 0.0
             self.reopened[worlds] = False
+        if ra.any():  # shut and out already: the approach, touch, closing, retreat and shut points are behind it
+            a = worlds[ra]
+            self.touched[a] = True
+            self.approach[a] = E.STAGE_APPROACH
+            self.door0[a] = CLOSE_DOOR_RANGE[1]  # the closing stage's span, which the shut door has covered
+            self.opened[a] = True
+            self.t_open[a] = 0
+            self.s_open[a] = self.front_s(q_arm[ra], a)
+            self.retreat[a] = 1.0
+            self.slam_dps[a] = 0.0
+            self.phi[a] = E.STAGE_APPROACH + E.STAGE_TOUCH + E.STAGE_SHUT + E.STAGE_RETREAT + self.shut_points
         if rs.any() and not self.close:
             # In the release phase from step 0: opened, at this step, the fingertip where it is. The baseline above
             # is the approach, the touch and the whole opening; the retreat starts from 0, and is all it earns.
@@ -827,19 +963,49 @@ class FreeDoorFleet(DoorFleet):
         In view if in front of the D415, within its 56 x 43 degree image and :data:`CAM_RANGE` of it; and
         then found but for :data:`CAM_DROP` of looks. The camera's pose is the hand-eye solve on the flange.
         """
-        k = len(worlds)
+        h, _, in_view, hidden = self._wrist_view(worlds, q, door_deg)
+        ok = in_view & ~hidden & (self.rng.random(len(worlds)) >= CAM_DROP)
+        return h + self.rng.normal(0.0, self.handle_noise, (len(worlds), 3)), ok
+
+    def _wrist_view(
+        self, worlds: np.ndarray, q: np.ndarray, door_deg: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """The handle (``base``) and in the wrist camera's axes; whether it is in the camera's image and range
+        (:attr:`wrist_near` to :data:`CAM_RANGE`'s far end); and, with :attr:`finger_mask`, whether the fingers hide any of it."""
         T = fk_frames(q)[-1] @ self.T_flange_cam
-        h = self.door_to_base(np.tile(HANDLE_LOCAL, (k, 1)), np.radians(door_deg), worlds)
+        h = self.door_to_base(np.tile(HANDLE_LOCAL, (len(worlds), 1)), np.radians(door_deg), worlds)
         c = np.einsum("kji,kj->ki", T[:, :3, :3], h - T[:, :3, 3])  # the handle in the camera's axes
         z = c[:, 2]
-        ok = (
-            (z > CAM_RANGE[0])
+        in_view = (
+            (z > self.wrist_near)
             & (z < CAM_RANGE[1])
             & (np.abs(c[:, 0]) < CAM_HALF_TAN[0] * z)
             & (np.abs(c[:, 1]) < CAM_HALF_TAN[1] * z)
-            & (self.rng.random(k) >= CAM_DROP)
         )
-        return h + self.rng.normal(0.0, self.handle_noise, (k, 3)), ok
+        hidden = np.zeros(len(worlds), dtype=bool)
+        if self.finger_mask:
+            fx, fy, cx, cy = CAM_PX
+            half = T[:, 2, :3] * (printer_door.HANDLE_H / 2)  # half the upright handle, in the camera's axes
+            ends = np.stack([c + half, c - half])
+            v_low = (fy * ends[..., 1] / np.maximum(ends[..., 2], 1e-6) + cy).max(0)
+            u = np.clip(np.rint(fx * c[:, 0] / np.maximum(z, 1e-6) + cx), 0, 639).astype(int)
+            closed = self.g_cmd[worlds] >= 0.5  # the gripper as commanded (at a reset, before it has moved)
+            hidden = v_low > np.where(closed, self._finger_line["closed"][u], self._finger_line["open"][u])
+        return h, c, in_view, hidden
+
+    def _look_aim(self) -> np.ndarray:
+        """How squarely the wrist camera faces the handle (the sim's), 0 to 1. 1: the handle within :data:`LOOK_CONE_DEG` of the
+        camera's axis, at a distance the camera's whole image takes in, and clear of the fingers; the camera then finds it but
+        for :data:`CAM_DROP`. Falling linearly to 0 at :data:`LOOK_FROM_DEG` off the axis, at the camera, and :data:`LOOK_FAR`
+        out; and a quarter less while the fingers hide it."""
+        _, c, _, hidden = self._wrist_view(np.arange(self.n), self.joint_q[:, self.arm], self.door_deg)
+        off = np.degrees(np.arctan2(np.hypot(c[:, 0], c[:, 1]), c[:, 2]))
+        d = np.linalg.norm(c, axis=1)
+        near = self.wrist_near / math.cos(math.radians(LOOK_CONE_DEG)) + 0.005
+        far = CAM_RANGE[1] - 0.10
+        aim = np.clip((LOOK_FROM_DEG - off) / (LOOK_FROM_DEG - LOOK_CONE_DEG), 0.0, 1.0)
+        reach = np.clip(np.minimum(d / near, (LOOK_FAR - d) / (LOOK_FAR - far)), 0.0, 1.0)
+        return aim * reach * np.where(hidden, 0.75, 1.0)
 
     def _look_base(self, worlds: np.ndarray, q: np.ndarray, door_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The base camera's look for the handle: in its image and range, the line of sight clear of the arm
@@ -917,8 +1083,15 @@ class FreeDoorFleet(DoorFleet):
         got = self._cam_ok
         self.handle_live = np.where(got[:, None], self._cam_meas, self.handle_live)
         self.cam_age = np.where(got, dt, self.cam_age + dt)
+        if (
+            self.confirm_sightings > 0
+        ):  # a sighting that reads the door closed, of a door that was: one more towards the finish
+            est = self._door_est(*self._printer_est())
+            seen = got & (est >= -10.0) & (est <= self.confirm_deg) & (self._cam_door <= self.closed_deg)
+            self.confirm_n = np.where(self.door_deg > self.closed_deg, 0, self.confirm_n + seen)
         everyone = np.arange(self.n)
         self._cam_meas, self._cam_ok = self._look_both(everyone, self.joint_q[:, self.arm], self.door_deg)
+        self._cam_door = self.door_deg.copy()
 
     def _printer_est(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The printer frame as the policy can know it: from the handle seen at the start and the turn seen."""
@@ -988,9 +1161,10 @@ class FreeDoorFleet(DoorFleet):
         ct, st = np.cos(th), np.sin(th)
         rx, ry = local[:, 0, 0] - hx, local[:, 0, 1] - hy
         in_door = np.stack([hx + ct * rx - st * ry, hy + st * rx + ct * ry, local[:, 0, 2]], 1)
-        gx, gw, gh = printer_door.GLASS
-        x0, z0 = printer_door.GLASS_PROUD, printer_door.GLASS_Z0
-        vd, sdd = self._box_near(in_door, (x0, -gw / 2, z0), (x0 + gx, gw / 2, z0 + gh))
+        gx, _, gh = printer_door.GLASS
+        x0, z0 = printer_door.GLASS_X0, printer_door.GLASS_Z0
+        y0, y1 = printer_door.GLASS_Y0, printer_door.GLASS_Y1
+        vd, sdd = self._box_near(in_door, (x0, y0, z0), (x0 + gx, y1, z0 + gh))
         vd = np.stack([ct * vd[:, 0] + st * vd[:, 1], -st * vd[:, 0] + ct * vd[:, 1], vd[:, 2]], 1)  # door -> printer
         v = np.concatenate([v, vd[:, None, :]], 1)
         sd = np.concatenate([sd, sdd[:, None]], 1)
@@ -1065,10 +1239,10 @@ class FreeDoorFleet(DoorFleet):
         th = np.radians(door_deg)[:, None]
         ct, st = np.cos(th), np.sin(th)
         in_door = np.stack([hx + ct * rx - st * ry, hy + st * rx + ct * ry, d[..., 2]], -1)
-        gx, gw, gh = printer_door.GLASS
-        x0, z0 = printer_door.GLASS_PROUD, printer_door.GLASS_Z0
-        reach = gx + printer_door.HANDLE_STANDOFF + printer_door.HANDLE_R
-        _, sd = self._box_near(in_door, (x0, -gw / 2, z0), (x0 + reach, gw / 2, z0 + gh))
+        _, _, gh = printer_door.GLASS
+        x0, z0 = printer_door.GLASS_X0, printer_door.GLASS_Z0
+        reach = printer_door.HANDLE_X + printer_door.HANDLE_R - x0
+        _, sd = self._box_near(in_door, (x0, printer_door.GLASS_Y0, z0), (x0 + reach, printer_door.GLASS_Y1, z0 + gh))
         return (sd - np.array(radii)[None]).min(1)
 
     def _open_door_start(self, q: np.ndarray, worlds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1319,7 +1493,57 @@ class FreeDoorFleet(DoorFleet):
             + ([np.c_[self.slipping.astype(float), (self.grip - 0.65) / 0.35]] if self.aware else []),
             1,
         ).astype(np.float32)
-        return self._cap_actor_upeak(obs), critic
+        obs = self._cap_actor_upeak(obs)
+        if self.abs_obs:
+            self.rel_obs = obs
+            """The relative form this step's absolute one was made from (a policy trained on it can be run alongside)."""
+            return self._abs_obs(obs, q, p, R), critic
+        return obs, critic
+
+    def _abs_obs(self, obs: np.ndarray, q: np.ndarray, p: np.ndarray, R: np.ndarray) -> np.ndarray:
+        """``abs_obs``: :data:`ABS_OBS`'s input from the relative form ``obs`` (its sensed values, as drawn) and the state."""
+        origin, c, s = self._printer_est()
+        door = obs[:, 43] * E.SUCCESS_DEG
+        gx, _, gh = printer_door.GLASS
+        hx, hy = printer_door.HINGE
+        rx, ry = printer_door.GLASS_X0 + gx / 2 - hx, (printer_door.GLASS_Y0 + printer_door.GLASS_Y1) / 2 - hy
+        th = -np.radians(door)  # opening turns about -z
+        gpx = hx + np.cos(th) * rx - np.sin(th) * ry
+        gpy = hy + np.sin(th) * rx + np.cos(th) * ry
+        glass = origin + np.stack(
+            [c * gpx - s * gpy, s * gpx + c * gpy, np.full(self.n, printer_door.GLASS_Z0 + gh / 2)], 1
+        )
+        frames = fk_frames(q)
+        points = [
+            p,
+            frames[6][:, :3, 3],
+            frames[4][:, :3, 3],
+            (frames[2][:, :3, 3] + frames[3][:, :3, 3]) / 2,
+            frames[2][:, :3, 3],
+        ]
+        return np.concatenate(
+            [
+                obs[:, 0:6],
+                self.joint_qd[:, self.arm_dof],
+                p,
+                R[:, :, 0],
+                R[:, :, 1],
+                self.handle_seen,
+                self.p_tgt,
+                self.R_tgt[:, :, 0],
+                self.R_tgt[:, :, 1],
+                obs[
+                    :, 21:39
+                ],  # the wrench, its peaks, the running peak, the gripper's command and closure, the last action
+                obs[:, 39:40],
+                self.handle_live,
+                obs[:, 43:44],
+                glass,
+                obs[:, 44:45],
+                *points,
+            ],
+            1,
+        ).astype(np.float32)
 
     # ------------------------------------------------------------ the demonstrator
     def expert(self, tau: np.ndarray) -> np.ndarray:

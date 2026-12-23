@@ -24,7 +24,7 @@ import numpy as np
 from close_common import E, F, P
 
 HX, HY = P.HINGE
-FACE = P.GLASS[0]  # the glass's front face, from the hinge along n [m]
+FACE = P.GLASS_BOX[1][0] - P.HINGE[0]  # the glass's front face, from the hinge along n [m]
 SHOULDER = np.array([0.0, 0.0, 0.089])
 PITCHES = np.radians(np.arange(15.0, 81.0, 5.0))
 
