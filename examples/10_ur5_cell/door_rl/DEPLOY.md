@@ -107,12 +107,33 @@ interface is the same (69 in, 7 out); `door_policy_runtime` reads what changed f
   reads after its tare.
 * Fingertip casings with their foam are modelled, and only the casing pads count as gripper.
 * `Policy.act` caps the actor's `u_peak` input at 0.9, as in training.
-* It trained with the printer anywhere around a 2 m square table, the base camera fixed in the room. At the usual
-  placement use the default `AzimuthFrame` (identity); other placements need the azimuth wiring first.
+* It trained with the printer anywhere around a 2 m square table, the base camera fixed in the room: the printer origin
+  0.65 to 1.03 m from the base axis, turned up to 36 deg about itself from facing the robot, at any azimuth. `DoorBackend`
+  turns the world about the base by the measured origin's azimuth (`AzimuthFrame.from_printer`), so the policy sees the
+  printer on its training ray wherever it stands; it warns when the printer is turned about itself past the training's range.
 
 Scores, 512 starts each, mean actions, seed 2024: at the usual placement it clears the door in 99.6%, stays within
 the real stop in 91.8% and fails in 0.2%; with the printer anywhere, 96.7%, 89.1% and 2.1%. Its release and
 back-away have not yet run on the real arm: run it first at the usual placement.
+
+**The wide-placement opener (2026-12-23): `runs/ppo_door_wide_v1/candidate_02500.pt`** (a copy of `ckpt_02500.pt`, sha256
+begins `b6785e7403e95759`; 75 inputs, the 12-22 CAD door, warm-started from `ppo_door_fn_open_c/ckpt_02000.pt`). It trained
+with the printer origin anywhere within 0.30 m of nominal and turned up to +-30 deg from it, wherever the arm can reach the
+handle (`place_wide.npz`: 71.8% of that disc and turn; the arm runs out of reach past about 0.10 m beyond nominal along
+the base-to-printer line, and on large + turns). Half its episodes started at `printer_view`, not turned with the printer,
+as the real runs do. `door_policy_runtime` knows it by its settings (`wide_place`) and refuses a printer outside that set
+before any motion (`printer_out_of_range`, section 4). Scores, 512 placements over the set, every start at `printer_view`,
+mean actions, seed 53001:
+
+| Opener | Released | Within limits | Failed | Timeout | 0.2-0.3 m out: released | Turned 20-30 deg: released |
+|---|---|---|---|---|---|---|
+| `wide_v1` 2500 | 99.6 | 97.5 | 0.2 | 0.2 | 99.3 | 98.9 |
+| `fn_open_c` 2000 (its warm start) | 88.3 | 85.7 | 2.0 | 9.8 | 84.0 | 79.7 |
+| `hs_open_c` 1500 | 66.2 | 49.8 | 9.8 | 24.0 | 62.5 | 62.1 |
+
+"Within limits" is released with the real wrist's force under 100 N and torque under 5 N m. Its two misses were both at
+the disc's edge (0.29 m): one arm contact at 76 deg of door, one that never reached the handle. `test_runtime_parity.py`
+passes on it. It has not run on the real arm.
 
 ## 3. Frames, units and fixed numbers
 
@@ -123,9 +144,10 @@ back-away have not yet run on the real arm: run it first at the usual placement.
   through the code's own DH chain (`DH_D`, `DH_A`, `DH_ALPHA`), not the controller's TCP.
 * **Printer frame:** origin on the table under the printer's front face, +x out of the front (towards the
   door), z up. The nominal printer is `printer_door.placement()`: origin (0.9179, -0.1958, -0.0173) m in
-  base, yaw 171.43 deg. The door hinges at (x, y) = `HINGE` = (0.008, -0.160) m about a vertical axis and
-  opens about -z; its free edge is at y = +0.160 m (shut). The cyan handle's centre (door shut) is
-  `HANDLE_LOCAL` = (0.052, 0.142, 0.254) m in the printer frame, 0.305 m from the hinge.
+  base, yaw 171.43 deg. The geometry is the user's SolidWorks model (`printer_door.py`). The door hinges at
+  (x, y) = `HINGE` = (-0.0050, -0.1555) m about a vertical axis (the frame's 3 mm pin holes, 3 mm in from the glass's hinge-side edge) and
+  opens about -z; its free edge is at y = +0.1595 m (shut). The cyan handle's centre (door shut) is
+  `HANDLE_LOCAL` = (0.0425, 0.1407, 0.2618) m in the printer frame, 0.300 m from the hinge.
 * **Wrench:** the Axia80's reading as the training sees it (`axia_twin` docstring): the force the world puts
   **on the tool** [N] and its moment [N m] about the sensor's tool-side face, 53.4 mm along the flange axis
   (`SENSOR_OFFSET`), in the flange's axes; **contact only** (no tool weight, no inertia).
@@ -175,6 +197,14 @@ touching three points of its front with the TCP or from an AprilTag on its case,
 
 The policy trained with the printer anywhere within +-4 cm and +-6 deg of nominal, its yaw known to 2.5 deg
 (noise): measured to about 0.5 deg and a few mm is better than training assumed.
+
+**`printer: auto`** finds the pose at the start of each run instead. Before the first policy step the backend holds
+the arm and reads the ArUco markers (`../printer_markers.py`) in `detect_frames` still wrist frames, places the printer
+with the registration file (`printer_markers`), and builds the runner there. It refuses before any motion, with the
+reason in the episode's end: `printer_not_found` (too few still frames, or no frame marker seen, in `detect_timeout_s`),
+`printer_markers_off` (the fit misses, or a door marker says the door is open for an opener: a marker has moved),
+`printer_out_of_range` (outside what the checkpoint trained for). The first chunk's info records the detected pose and
+its fit. It needs OpenCV's `aruco` and scipy in the running environment, and checks for both when it connects.
 
 ## 5. The action and the command chain (every 0.1 s)
 
@@ -265,7 +295,7 @@ whenever the camera can see it, with its age:
   then found in 90 percent of looks; 8 mm of noise per axis; **arriving 100 ms after it was taken**.
 * On the real cell: find the cyan cylinder in the colour image (it is the only cyan thing at the door),
   take its centroid's ray through `T_FLANGE_CAM` and `D415_640`, and intersect it with the circle the
-  handle's centre travels: radius 0.305 m about the hinge axis of the measured printer, at height 0.254 m
+  handle's centre travels: radius 0.300 m about the hinge axis of the measured printer, at height 0.262 m
   over the table. That needs no depth (unreliable on glass) and gives the door angle with it. Reject a
   detection more than 1-2 cm off that circle.
 * Row 40-42 is the last detection; row 44 its age [s] (time since the image was taken), capped at 3 s. At
@@ -332,13 +362,24 @@ ur5-VLA's safety layer is the guardrail that holds the policy; it knows nothing 
 * **Ours, handed to ur5-VLA through `DoorBackend.guards()`:** the **printer clearance**. Nothing but the gripper's hand
   (the flange, **the D415** at flange pose @ `T_FLANGE_CAM`, the wrist, mid-forearm and elbow) within `clearance_m` (0.02 m) of the
   printer's case, its AMS or the door's glass. ur5-VLA's safety layer calls it every tick on the measured joints and on every
-  target, on its execution thread; a `Violation("clearance", ...)` stops the episode. The door is wherever it could be: the angle
-  of the last accepted sighting, widened by `guard_rate_deg_s` x the time since it was accepted, within 0 to 120 deg
-  (a door never seen: shut as of the episode's start). The estimate is read from one tuple `(deg, host time)` that `infer`
-  replaces whole, so the guard never reads half of an update. The training fails an episode when anything but the 2F-85's hand
-  presses the printer over 10 N; this check is why the policy's own rows 45-64, which leave the D415 out, are not enough.
-  Cost: `test_backend_guard.py` measures it on random poses with the whole 0-120 band: about 0.2-0.3 ms per call
-  (median 0.19-0.25 ms, p99 0.22-0.28, worst 0.31-0.46 ms over four door-age cases and 400 random poses, with a simulation running; a tick is 8 ms).
+  target, on its execution thread; a `Violation("clearance", ...)` stops the episode. The door is checked at every angle it may be
+  at (`door_policy_runtime.DoorSpan`). The door has friction and moves only when the arm moves it: the tool pushes it out of its
+  way (the glass and the handle cannot pass through the tool's solid parts: the coupler and Axia80, the D415, the hand's housing
+  and the casings' cores), or the fingers drag it by the handle's bar held between them. Each step, `infer` follows the measured
+  joints and closure since the last observation in moves of at most 1 cm of any corner of the tool's bounds (plus the fingers'
+  own travel), yielding the GIL between moves so the guard's tick waits under 1 ms, narrows the angles by each accepted
+  sighting (its angle +- 3 deg, plus `guard_rate_deg_s` x the frame's age), and plans the guard's angles: every angle the door may
+  take while the arm runs the new chunk, the gripper held or going to its command, widened by `POSE_ERR_DEG` (5 deg) for the
+  printer pose's error. An opener starts with the door within 3 deg of shut; a closer anywhere from 0 to 106 deg (the
+  door's stop, `DOOR_STOP_DEG`) until it is seen. The tool's shapes are boxes in the flange frame, held to the twin's posed
+  2F-85 by `test_hand_table.py` (0.05 mm).
+  The guard reads one array of angles that `infer` replaces whole, so it never reads half of an update. Its `Violation` gives
+  the angles as `door_may_deg` ranges and their hull as `door_band_deg`. The training fails an episode when anything but the
+  2F-85's hand presses the printer over 10 N; this check is why the policy's own rows 45-64, which leave the D415 out, are not
+  enough. Cost, from `test_backend_guard.py`: the guard at most 0.35 ms a call over 400 random poses (a tick is 8 ms);
+  `infer`'s follow and plan, the hand on a straight line to 30 mm before the handle at 25 mm a step, worst 17 ms (a step is
+  100 ms). With follow and plan running every 50 ms on the infer thread, an 8 ms tick of two guard calls started at most
+  0.9 ms late and took at most 2 ms.
 
 ## 10. Bring-up, in order (the arm moves only with the user's go)
 
@@ -354,6 +395,7 @@ ur5-VLA's safety layer is the guardrail that holds the policy; it knows nothing 
 ## 11. What the training side provides and will change
 
 * The next checkpoint to run: `runs/ppo_door_v9_ring/candidate_26400.pt` (section 2).
+* The wide-placement opener, the printer within 0.30 m and +-30 deg: `runs/ppo_door_wide_v1/candidate_02500.pt` (section 2).
 * The closing policy, 70 inputs, waiting on a door switch: `runs/ppo_door_c2_shut/candidate_02000.pt` (section 12).
 * The checkpoint to deploy: `runs/ppo_door_v5_aware/deploy.pt` (section 2), with its `settings`. Its
   training added a joint penalty and a halving of an episode's points when the robot presses on itself; neither
@@ -400,12 +442,14 @@ ur5-VLA's policy yaml (`-p configs/policy/door_rl.yaml`) is the one file the use
 | Key | Default | What it is, and where the value comes from |
 |---|---|---|
 | `checkpoint` | required | the training checkpoint; its `settings` pick the finish rule |
-| `printer: {x, y, yaw_deg, z?}` | required | the printer frame in base, measured by touch (ur5-VLA's `locate-printer`), `z` the table under it |
+| `printer: {x, y, yaw_deg, z?}` or `auto` | required | the printer frame in base, measured by touch (ur5-VLA's `locate-printer`), `z` the table under it; `auto` reads it from the markers at the start of each run (section 4) |
+| `printer_markers` | none | `printer: auto` only, and then required: the `printer_markers.py register` file |
+| `detect_frames`, `detect_timeout_s`, `detect_still_rad_s` | 5, 5.0, 0.02 | `printer: auto`: still wrist frames to read, how long to wait for them [s], and the joint speed a frame counts as still under [rad/s] |
 | `cameras.<name>.detector` | hue 185-212, sat 0.35, val 0.20, `min_pixels` 40, `max_blobs` 4, `edge_margin_px` 2 | the handle's colour and blob; tuned on the 2026-11-06 demo (wrist), the base's own gate in the sample yaml |
 | `cameras.<name>.fuse` | true | false: judged and logged, never given to the policy. A camera is fused only if this is true AND ur5-VLA says its pose is `calibrated` (the base camera is an estimate today) |
 | `gripper_open_reading`, `gripper_shut_reading` | 0.012, 0.906 | the Robotiq's reading open and shut on nothing (episodes 8, 9); mapped to 0 .. 0.98 |
 | `clearance_m` | 0.02 | the printer-clearance guard; null turns it off |
-| `guard_rate_deg_s` | 50 | the guard's door band grows by this x the time since the last accepted sighting (the training's door: under 50 deg/s 99.9%) |
+| `guard_rate_deg_s` | 50 | how fast the door may move while a camera frame travels: an accepted sighting holds the guard's door within its angle +- (3 deg + this x the frame's age) |
 | `horizon` | 4 | chunk steps (0.1 s apart) |
 | `time_scale` | 1 | 2 = half speed: each policy step takes 0.2 s, the policy clock runs slower; scale `control.max_episode_s` with it |
 | `torch_threads`, `device` | 1, `cpu` | the policy shares the process with the 125 Hz execution thread |
@@ -446,7 +490,7 @@ What ur5-VLA must change for `DoorBackend`; nothing else:
 3. **The yaml:** `backend:` becomes the path line above. Keys the class no longer reads, which now **raise** (the class parses its own
    keys): `runtime` (the class finds its runtime itself), `success_deg` and `success_hold_s` (the finish rule is ours, per checkpoint:
    no 1 s hold), `door_max_age_s` (the 0.5 s door-age limit is gone), `door_rate_deg_s` (now `guard_rate_deg_s` for the guard and
-   `jump_rate_deg_s` for the gate), `door_range_deg` (the guard's 0-120 is fixed by the handle's circle; the gate has
+   `jump_rate_deg_s` for the gate), `door_range_deg` (the guard's 0-106 is the door's travel, `DOOR_STOP_DEG`; the gate has
    `sighting_door_range_deg`), `cameras.*.calibration` and `cameras.*.intrinsics` (ur5-VLA's run config now), `tool` (its `ft_sensor` section), `cameras.*.detector.max_off_circle_m` and
    `.range_m` (now the top-level `max_off_circle_m` and `range_m`). The `compliance`, `control` and `max_episode_s` keys stay ur5-VLA's.
    Add `release_late_s` only to change the backstop.
