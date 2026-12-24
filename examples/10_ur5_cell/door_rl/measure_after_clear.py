@@ -99,7 +99,7 @@ origin0, yaw0 = F.printer_door.placement()
 
 
 def reach(door):
-    return RT.HINGE[0] + RT.GLASS[1] * np.sin(np.radians(np.clip(door, 0.0, RT.RELEASE_STOP_DEG)))
+    return RT.HINGE[0] + RT.DOOR_SPAN * np.sin(np.radians(np.clip(door, 0.0, RT.RELEASE_STOP_DEG)))
 
 
 obs, _ = env.reset()
