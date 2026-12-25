@@ -65,7 +65,7 @@ def calib(name: str, file: str) -> L.CameraPose:
 
 def make(old_rules: bool, start_check: bool = False) -> B.DoorBackend:
     params = {
-        "checkpoint": CKPT,
+        "tasks": L.tasks(CKPT),
         "printer": {"x": 0.9273, "y": -0.1937, "yaw_deg": 178.26},
         "time_scale": 2.0,
         "clearance_m": None,
@@ -122,7 +122,7 @@ def replay(old_rules: bool, index_timing: bool, start_check: bool = False) -> di
             q[i].copy(),
             float(grip[i]),
             None,
-            "",
+            be.task,
             float(t[i]),
             ft[i].copy(),
             qd=qd[i].copy(),

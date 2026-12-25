@@ -301,7 +301,7 @@ def real() -> None:
                 np.asarray(c["obs_q"]),
                 c["obs_gripper"],
                 None,
-                "",
+                be.task,
                 t,
                 ft=ticks["ft"][k],
                 qd=ticks["qd"][k],
