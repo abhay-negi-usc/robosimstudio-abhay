@@ -142,6 +142,7 @@ if ck["settings"].get("args", {}).get("env", "demo") == "free":
         table_clear=table_clear,
         ring_scale=args.ring_scale,
         start_spread=args.start_spread,
+        ring_radius=tuple(ck["settings"].get("RING_RADIUS", F.RING_RADIUS)),
         square_table=square_table,
         casing_foam=casing_foam,
         upeak_cap=upeak_cap,

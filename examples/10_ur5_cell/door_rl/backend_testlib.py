@@ -79,9 +79,15 @@ def make_backend(ckpt: str, printer: RT.PrinterPose, free_chain: bool = False, *
     be = B.DoorBackend(**p)
     be.attach(context())
     be.connect()
+    policy_frame(be)
     if free_chain:
         be.runner.chain.real_limits, be.runner.chain.reanchor_rad = False, float("inf")
     return be
+
+
+def policy_frame(be: B.DoorBackend) -> None:
+    """No turn about the base: a simulated world is the policy's own frame already, and a log from before the turn has none."""
+    be.runner.obs.frame = be.runner.chain.frame = RT.AzimuthFrame()
 
 
 def reading(closure: float, cfg: B.DoorConfig) -> float:
@@ -89,8 +95,11 @@ def reading(closure: float, cfg: B.DoorConfig) -> float:
     return cfg.gripper_open_reading + closure / 0.98 * (cfg.gripper_shut_reading - cfg.gripper_open_reading)
 
 
-def observation(be: B.DoorBackend, q, closure, t, wrench=None, f_peak=0.0, tau_peak=0.0, held=False) -> Observation:
-    """An Observation whose compensated wrench is ``wrench`` and whose window peaks are ``f_peak``, ``tau_peak``."""
+def observation(
+    be: B.DoorBackend, q, closure, t, wrench=None, f_peak=0.0, tau_peak=0.0, held=False, qd=None
+) -> Observation:
+    """An Observation whose compensated wrench is ``wrench`` and whose window peaks are ``f_peak``, ``tau_peak``; ``qd`` the joint
+    speeds [rad/s] (zero if not given)."""
     off = be.runner.tool.offset(np.asarray(q, dtype=float))
     ft = off + (np.zeros(6) if wrench is None else np.asarray(wrench, dtype=float))
     hi = ft.copy()
@@ -107,6 +116,7 @@ def observation(be: B.DoorBackend, q, closure, t, wrench=None, f_peak=0.0, tau_p
         ft_min=np.minimum(ft, off),
         ft_max=hi,
         held=held,
+        qd=np.zeros(6) if qd is None else np.asarray(qd, dtype=float),
     )
 
 
@@ -168,6 +178,7 @@ def free_env(ck: dict, n: int, seed: int, release: bool | None = None, **over):
         square_table=float(ck.get("square_table", a_.get("square_table", 0.0))),
         casing_foam=bool(a_.get("casing_foam")),
         upeak_cap=float(a_.get("upeak_cap", 0.0)),
+        ring_radius=tuple(ck["settings"].get("RING_RADIUS", F.RING_RADIUS)),
     )
     kw.update(over)
     return F.FreeDoorFleet(**kw)
