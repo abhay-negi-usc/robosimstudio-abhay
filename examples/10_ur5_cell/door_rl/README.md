@@ -5,6 +5,11 @@ and where it departs): the cell's UR5 CB3 as it ships, the X1E with its hinged, 
 (`../printer_door.py`, hinge friction fitted to the demo's Axia80), built 1024 times into one model
 and stepped together on the GPU.
 
+**The printer is the user's SolidWorks model** (`../printer_door.py`: the case's collision boxes, and the door of their updated
+CAD, 2026-12-22: the 3.2 mm glass set into the frame, the hinge pin 5 mm behind the frame's face, the 32 mm handle 0.300 m from the hinge,
+34.5 mm tall). The checkpoints v1 to v9 and the `fn_` runs were trained on the earlier hand-measured printer (a 28 mm handle, 8 mm glass,
+the hinge on the glass's back edge, the handle 0.305 m from the hinge); they run on this one zero-shot, and `demos_1217/` is placed at `demo_from_episode.KEPT_POSE`. The door's friction, damping, magnet force and mass are the fitted ones.
+
 | file | what |
 | --- | --- |
 | `door_env.py` | `DoorFleet`: the worlds, the batched Axia80, the residual action, the observation, both rewards |

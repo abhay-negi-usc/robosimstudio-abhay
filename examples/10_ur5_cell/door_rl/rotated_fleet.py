@@ -7,7 +7,7 @@ scalar, or one angle per world): the printer's origin and yaw, and the start's s
 where it was (it is fixed in the room), so it sees the handle from some ``phi`` and not others. Nothing in
 ``door_env*.py`` is touched.
 
-* the printer: ``place_printer`` is given the canonical (dx, dy, dyaw); the printer's origin goes to Rz(phi) of its
+* the printer: ``place_printer`` is given the canonical (dx, dy, dyaw, dz); the printer's origin goes to Rz(phi) of its
   canonical origin and its yaw turns by phi (``place_map`` turns about the nominal origin, then adds (dx, dy)).
 * the start: ``_spread_start`` (the ``start_spread`` machinery, which fresh starts take) adds phi to the pan.
   Part-way, scattered and release starts are not used (the IK that moves them with the printer cannot follow a
@@ -46,7 +46,7 @@ class RotatedFleet(F.FreeDoorFleet):
 
     def place_printer(self, worlds, place):
         worlds = np.asarray(worlds, dtype=int)
-        place = np.asarray(place, dtype=float).reshape(len(worlds), 3).copy()
+        place = np.asarray(place, dtype=float).reshape(len(worlds), 4).copy()
         phi = self._phi(worlds)
         org = printer_door.placement()[0][:2]
         moved = np.einsum("kij,kj->ki", _rz_rows(phi)[:, :2, :2], org + place[:, :2])  # Rz(phi)(origin + d)
