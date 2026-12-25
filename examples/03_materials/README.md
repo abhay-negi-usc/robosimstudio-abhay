@@ -378,9 +378,11 @@ The plate is a proxy body of the sheet's own 0.26 kg that the pads really touch 
 friction) and that a weld holds to the pad with the stronger touch once they pinch it, up to what the pinch's
 friction can carry; behind it a Kirchhoff plate on a 25 x 25 node grid, in its own frame, holds the contact patch,
 bends, and feels the bed's magnet through a per-cell pressure that falls off with the gap. Its normal force and
-torque go onto the proxy body, so what the pads feel is read off their contacts and the weld, the way a force sensor
-behind them would: this script prints that reading beside the finite elements' own, as `F` (the lift force) and
-`tau` (the moment at a sensor 161.6 mm behind the pads) against the 100 N and 5 N m the real sensor can carry.
+torque go onto the proxy body, and the sheet beside the pinch rests on the bottom pad's face, so what the pads feel
+is read off their contacts, the weld and the sheet's own push on them, the way a force sensor behind them would:
+this script prints that reading beside the finite elements' own (their force on the proxy body and their press on
+the pads), as `F` (the lift force) and `tau` (the moment at a sensor 161.6 mm behind the pads) against the 100 N
+and 5 N m the real sensor can carry.
 
 Every number about the plate and the magnet is a placeholder (`rss.magnetic_plate`'s docstring says
 which), chosen so the middle of the edge is out of reach of the sensor and a corner is within it.
