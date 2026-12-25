@@ -43,8 +43,9 @@ env.reset()
 rng = np.random.default_rng(args.seed)
 n = env.n
 everyone = np.arange(n)
-gx, gw, gh = printer_door.GLASS
-x_back, x_front = printer_door.GLASS_PROUD, printer_door.GLASS_PROUD + gx
+gx, _, gh = printer_door.GLASS
+GY1 = printer_door.GLASS_Y1
+x_back, x_front = printer_door.GLASS_X0, printer_door.GLASS_X0 + gx
 contact_k = np.flatnonzero(env.clean_touched & (env.clean_door < 60.0))
 drag_k = np.flatnonzero((env.clean_t > 33.0) & (env.clean_t < 42.0))
 dep, wid, hgt = printer_door.CASE
@@ -92,8 +93,8 @@ while per_kind().min() < quota and tries < 300:
     )
     y = np.select(
         [kind == 0, kind == 1],
-        [gw / 2 - rng.uniform(0.0, 0.06, n), gw / 2 - rng.uniform(0.01, 0.06, n)],
-        gw / 2 + rng.uniform(0.03, 0.07, n),
+        [GY1 - rng.uniform(0.0, 0.06, n), GY1 - rng.uniform(0.01, 0.06, n)],
+        GY1 + rng.uniform(0.03, 0.07, n),
     )
     p_goal = env.door_to_base(np.stack([x, y, z], 1), np.radians(th), everyone)
     k = rng.choice(contact_k, n)
