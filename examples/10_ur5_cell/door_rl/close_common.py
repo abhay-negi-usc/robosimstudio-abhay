@@ -1,10 +1,10 @@
 """Shared pieces for the close run's scratch work: the v9 env with --close, the 26400 checkpoint's flags."""
 
 import sys
+from pathlib import Path
 
-D = "/home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl"
+D = str(Path(__file__).resolve().parent)
 sys.path.insert(0, D)
-sys.path.insert(0, "/tmp/claude-1000/s/769839650457/scratchpad/c1")
 import door_env as E  # noqa: F401
 import door_env_free as F
 import numpy as np

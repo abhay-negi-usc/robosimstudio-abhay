@@ -24,7 +24,7 @@ import numpy as np
 from close_common import E, F, P
 
 HX, HY = P.HINGE
-FACE = P.GLASS[0]  # the glass's front face, from the hinge along n [m]
+FACE = P.GLASS_BOX[1][0] - P.HINGE[0]  # the glass's front face, from the hinge along n [m]
 SHOULDER = np.array([0.0, 0.0, 0.089])
 PITCHES = np.radians(np.arange(15.0, 81.0, 5.0))
 
@@ -72,9 +72,9 @@ class ScriptedCloser:
     # ---- frames
     def frames(self, env):
         if self.privileged:
-            origin, yaw = P.placement()
+            _, yaw = P.placement()
             a = yaw + env.place[:, 2]
-            org = origin[None] + np.c_[env.place[:, :2], np.zeros(env.n)]
+            org = env.place_origin(np.arange(env.n))
             c, s = np.cos(a), np.sin(a)
             door = env.door_deg
         else:
