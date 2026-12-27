@@ -142,6 +142,7 @@ if ck["settings"].get("args", {}).get("env", "demo") == "free":
         table_clear=table_clear,
         ring_scale=args.ring_scale,
         start_spread=args.start_spread,
+        ring_radius=tuple(ck["settings"].get("RING_RADIUS", F.RING_RADIUS)),
         square_table=square_table,
         casing_foam=casing_foam,
         upeak_cap=upeak_cap,
@@ -213,6 +214,7 @@ while len(rows) < args.episodes:
             "place_dx_cm": float(ep_place[w, 0] * 100),
             "place_dy_cm": float(ep_place[w, 1] * 100),
             "place_yaw_deg": float(np.degrees(ep_place[w, 2])),
+            "place_up_mm": float(ep_place[w, 3] * 1000),
             **(
                 {
                     "ring_radial_cm": float(info["ring_radial"][w] * 100),

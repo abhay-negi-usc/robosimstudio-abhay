@@ -416,6 +416,7 @@ class TestTheLibraryNamesTheSiblingOnlyAsAString(unittest.TestCase):
                 "robosimstudio_materials.dough",
                 "robosimstudio_materials.granular",
                 "robosimstudio_materials.liquid",
+                "robosimstudio_materials.magnetic_plate",
                 "robosimstudio_materials.paper",
                 "robosimstudio_materials.rod",
                 "robosimstudio_materials.soft",
