@@ -2,11 +2,12 @@
 """Starts at the moment the opener hands over: the door open, the hand clear in front of it.
 
 ``--close`` trains a second policy that picks up where the door-opening policy leaves off: the opener
-(``runs/ppo_door_v9_ring/candidate_26400.pt``) opens the door to 90 degrees, lets go and backs out the front, and its episode
+(``runs/ppo_door_up_v1/candidate_03200.pt``) opens the door to 90 degrees, lets go and backs out the front, and its episode
 ends the step the hand is clear (:meth:`door_env.DoorFleet.clear_criteria`). This rolls that checkpoint out at its full training
-range (v9's flags, ``ring_scale`` 1, ``start_spread`` 1) and, for each episode that clears, keeps the state at the clear step:
-every joint's position and velocity, the policy's joint target and gripper command, the door's angle and the printer's
-placement. ``--close-start-share`` of a closing run's episodes then start from one of them (``door_env_free.CLOSE_FILE``).
+range (its flags, ``ring_scale`` 1, ``start_spread`` 1, and a wide opener's own height; its wide range a share of the whole
+each round, ``--wide-scales``, so a closer's curriculum finds hand-overs at every share) and, for each episode that clears,
+keeps the state at the clear step: every joint's position and velocity, the policy's joint target and gripper command, the
+door's angle and the printer's placement, in the sim's world and as drawn (``world``, which the curriculum draws by). ``--close-start-share`` of a closing run's episodes then start from one of them (``door_env_free.CLOSE_FILE``).
 
 A state is kept only if it is finite, no failure is on it, the wrist reads under the real stop (this period's peak force and
 torque, scaled and unscaled), and the door reads under the real stop's angle of 100 degrees.
@@ -54,7 +55,8 @@ BOOL_FLAGS = (
 
 def build_env(ck: dict, worlds: int, seed: int) -> F.FreeDoorFleet:
     """The opener's training worlds at their full range, as its last run built them (its flags, ``ring_scale`` 1 and
-    ``start_spread`` 1), with no release starts (those stand the printer at its old place, and begin after the opening)."""
+    ``start_spread`` 1; a wide opener's ``wide_place`` 1 and its own ``place_up`` and ``view_start_share``), with no release
+    starts (those stand the printer at its old place, and begin after the opening)."""
     a = ck["settings"]["args"]
     flags = {k: bool(a.get(k, False)) for k in BOOL_FLAGS}
     env = F.FreeDoorFleet(
@@ -70,6 +72,10 @@ def build_env(ck: dict, worlds: int, seed: int) -> F.FreeDoorFleet:
         upeak_cap=float(a.get("upeak_cap", 0.0)),
         release_decay=float(a.get("release_decay", 0.0)),
         place_obs=ck["model"]["actor.0.weight"].shape[1] > 39,
+        abs_obs=bool(a.get("abs_obs", False)),
+        wide_place=1.0 if float(a.get("wide_place") or 0.0) > 0 else 0.0,
+        place_up=float(a.get("place_up") or 0.0),
+        view_start_share=float(a.get("view_start_share") or 0.0),
         **flags,
     )
     env.act_blend = env.kick_blend = env.sing_blend = env.reward_blend = 1.0
@@ -79,7 +85,7 @@ def build_env(ck: dict, worlds: int, seed: int) -> F.FreeDoorFleet:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default=str(E.HERE / "runs/ppo_door_v9_ring/candidate_26400.pt"))
+    ap.add_argument("--ckpt", default=str(E.HERE / "runs/ppo_door_up_v1/candidate_03200.pt"))
     ap.add_argument("--count", type=int, default=2400, help="states to keep")
     ap.add_argument("--worlds", type=int, default=256)
     ap.add_argument("--seed", type=int, default=31, help="round i uses seed + i")
@@ -89,6 +95,11 @@ def main() -> None:
         help="comma list: the share of the policy's own std added to its "
         "mean actions, a round each in turn (0 is the mean)",
     )
+    ap.add_argument(
+        "--wide-scales",
+        default="0.25,0.5,0.75,1",
+        help="comma list: a wide opener's share of its wide range (and height), a round each in turn",
+    )
     ap.add_argument("--round-steps", type=int, default=400, help="policy steps a round runs")
     ap.add_argument("--max-rounds", type=int, default=40)
     ap.add_argument("--out", default=str(F.CLOSE_FILE))
@@ -96,6 +107,7 @@ def main() -> None:
 
     ck = torch.load(args.ckpt, map_location="cuda:0", weights_only=False)
     stds = [float(x) for x in args.std_scales.split(",")]
+    wides = [float(x) for x in args.wide_scales.split(",")]
     env = build_env(ck, args.worlds, args.seed)
     ac = ActorCritic(env.OBS_DIM, ck["model"]["critic.0.weight"].shape[1], env.ACT_DIM).cuda()
     ac.load_state_dict(ck["model"])
@@ -106,6 +118,7 @@ def main() -> None:
         "g",
         "door_deg",
         "place",
+        "world",
         "closure",
         "front_s",
         "step",
@@ -153,6 +166,7 @@ def main() -> None:
                     "g": env.g_cmd[w],
                     "door_deg": env.door_deg[w],
                     "place": env.place[w],
+                    "world": env.ep_world[w],
                     "closure": env.joint_q[w, env.drivers[0]] / env.grip_closed,
                     "front_s": env.front_s(q, w),
                     "step": env.steps[w],
@@ -172,6 +186,8 @@ def main() -> None:
             break
         env.rng = np.random.default_rng(args.seed + rnd)
         state["rnd"], state["std"] = rnd, stds[rnd % len(stds)]
+        if env.wide_place > 0:
+            env.wide_place = wides[rnd % len(wides)]
         obs, _ = env.reset()
         for _ in range(args.round_steps):
             with torch.no_grad():
@@ -181,7 +197,7 @@ def main() -> None:
             obs, _, _, _, _, _ = env.step(a.cpu().numpy())
         n = sum(len(x) for x in kept["door_deg"])
         print(
-            f"round {rnd} (std {state['std']:g}): {n} kept of {tally['cleared']} cleared ({tally['unsane']} not sane), "
+            f"round {rnd} (std {state['std']:g}, wide {env.wide_place:g}): {n} kept of {tally['cleared']} cleared ({tally['unsane']} not sane), "
             f"{tally['ended']} episodes ended",
             flush=True,
         )
@@ -192,7 +208,7 @@ def main() -> None:
     print(
         f"{len(out['door_deg'])} close starts -> {args.out}\n door {np.percentile(out['door_deg'], [0, 5, 50, 95, 100]).round(1)} deg"
         f"\n place x {np.percentile(pl[:, 0] * 100, [0, 50, 100]).round(1)} cm, y {np.percentile(pl[:, 1] * 100, [0, 50, 100]).round(1)} cm, "
-        f"yaw {np.degrees(np.percentile(pl[:, 2], [0, 50, 100])).round(1)} deg"
+        f"yaw {np.degrees(np.percentile(pl[:, 2], [0, 50, 100])).round(1)} deg, up {np.percentile(pl[:, 3] * 100, [0, 50, 100]).round(1)} cm"
         f"\n closure (0 open, 1 shut) {np.percentile(out['closure'], [5, 50, 95]).round(2)}"
         f"\n front_s {np.percentile(out['front_s'], [5, 50, 95]).round(3)} m"
         f"\n step cleared {np.percentile(out['step'], [5, 50, 95])}"
