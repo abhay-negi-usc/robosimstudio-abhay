@@ -30,8 +30,6 @@ from ur5vla.types import ActionChunk, CameraIntrinsics, Frame, Observation, Poli
 
 log = logging.getLogger(__name__)
 
-DOOR_TRAVEL_DEG = (0.0, 120.0)
-"""The handle circle's door angles (``PrinterPose.handle_on_ray``): the clearance guard's band is held to it."""
 Q_AT_MAX_S = 0.2
 """The arm's pose at a frame's capture is back-dated from the observation's by at most this long."""
 
@@ -120,8 +118,9 @@ class DoorConfig:
     clearance_m: float | None = 0.02
     """The guard: nothing but the gripper's hand within this many metres of the printer's case, AMS or door glass. null: off."""
     guard_rate_deg_s: float = 50.0
-    """The guard's door band grows by this rate x the time since the last accepted sighting (the training's door moves
-    under 50 deg/s 99.9% of the time)."""
+    """How fast the door may move [deg/s] while a camera frame travels: an accepted sighting holds the guard's door within its
+    angle +- (``SIGHT_ERR_DEG`` + this x the frame's age). Between sightings the door moves only as the arm moves it
+    (:class:`door_policy_runtime.DoorSpan`). The hand at 0.25 m/s moves the handle under 50 deg/s."""
     horizon: int = 4
     """Chunk steps, 0.1 s apart: from-target, new target, then held."""
     time_scale: float = 1.0
@@ -230,9 +229,14 @@ class DoorBackend(PolicyBackend):
         self.ctx: BackendContext | None = None
         self.runner = None
         self.now = time.monotonic  # the guard's clock (the frames' and observations' clock)
-        # (door angle [deg], host time of the sighting it is from): what the guard (the exec thread) reads. Always replaced
-        # whole, never edited, so a read sees one pair.
+        # (door angle [deg], host time of the sighting it is from), for the logs.
         self._door: tuple[float, float] = (0.0, -math.inf)
+        # Where the door may be (the infer thread's), the joints and closure it was moved to, and what the guard (the exec
+        # thread) reads: the door angles [deg] it may be at while the arm runs the chunk. Always replaced whole, never edited.
+        self.sweep: RT.DoorSweep | None = None
+        self._span: RT.DoorSpan | None = None
+        self._span_at: tuple[np.ndarray, float] | None = None
+        self._guard: np.ndarray = RT.DOOR_CELLS
         self._fresh = True
         self.steps = 0
         self.held_steps = 0
@@ -266,6 +270,8 @@ class DoorBackend(PolicyBackend):
         printer = RT.PrinterPose.from_measured(
             float(p["x"]), float(p["y"]), math.radians(p["yaw_deg"]), **({"z": float(p["z"])} if "z" in p else {})
         )
+        # The world turned about the base so the printer stands where the training put it (AzimuthFrame).
+        frame = RT.AzimuthFrame.from_printer(printer)
         try:
             self.runner = RT.Runner(
                 str(ckpt),
@@ -273,13 +279,19 @@ class DoorBackend(PolicyBackend):
                 printer,
                 RT.ToolWeight(tare_q, mass, com),
                 device=c.device,
+                frame=frame,
                 time_scale=c.time_scale,
             )
         except ValueError as exc:
             raise ConfigError(f"policy.checkpoint {ckpt}: {exc}") from exc
-        yaw_off = math.degrees(printer.yaw_seen)
-        if abs(yaw_off) > 6.0:
-            log.warning("the printer is turned %.1f deg from the training nominal; it trained within +-6 deg", yaw_off)
+        yaw_off = math.degrees(RT.wrap(printer.yaw_seen - frame.theta))
+        yaw_max = math.degrees(RT.PLACE_YAW_RANGE + (RT.RING_YAW if self.runner.policy.ring else 0.0))
+        if abs(yaw_off) > yaw_max:
+            log.warning(
+                "the printer is turned %.1f deg about itself from the training's; it trained within +-%.0f deg",
+                yaw_off,
+                yaw_max,
+            )
         if c.time_scale != 1.0:
             log.warning(
                 "door policy in SLOW MOTION: x%.2f (each 0.1 s step takes %.2f s)",
@@ -293,6 +305,7 @@ class DoorBackend(PolicyBackend):
                 "on the arm" if eye.frame == "flange" else "fixed",
                 "" if eye.fuse else "; LOGGED ONLY, not given to the policy",
             )
+        self.sweep = RT.DoorSweep(printer)
         rt_file = Path(RT.__file__)
         return PolicyInfo(
             backend="door",
@@ -305,9 +318,11 @@ class DoorBackend(PolicyBackend):
                 "checkpoint_iter": self.runner.policy.iter,
                 "finish": self.runner.finish.kind,
                 "runtime_sha256": _sha256(rt_file),
+                "backend_sha256": _sha256(Path(__file__)),
                 "printer": dict(p),
                 "handle_seen": printer.handle_seen.tolist(),
                 "yaw_seen_deg": yaw_off,
+                "azimuth_deg": math.degrees(frame.theta),
                 "cameras": {
                     n: {
                         "frame": e.frame,
@@ -369,35 +384,26 @@ class DoorBackend(PolicyBackend):
     def guards(self) -> list:
         return [] if self.cfg.clearance_m is None else [self.clearance_guard]
 
-    def door_band(self, deg: float, age: float) -> tuple[float, float]:
-        """The door angles [deg] the door may be at, seen at ``deg`` ``age`` seconds ago."""
-        half = self.cfg.guard_rate_deg_s * max(0.0, age)
-        return max(DOOR_TRAVEL_DEG[0], deg - half), min(DOOR_TRAVEL_DEG[1], deg + half)
-
-    def clearance(self, q: np.ndarray, lo: float, hi: float) -> float:
-        """The least clearance of the arm to the printer with the door anywhere in [lo, hi] deg (1 deg apart: the glass's edge
-        moves 5.6 mm a step)."""
-        printer = self.runner.printer
-        if hi - lo < 0.5:
-            return float(RT.watchdog_clearance(q, printer, 0.5 * (lo + hi)))
-        return float(RT.watchdog_clearance(q, printer, np.linspace(lo, hi, int(np.ceil(hi - lo)) + 1)))
+    def clearance(self, q: np.ndarray, cells: np.ndarray) -> float:
+        """The least clearance of the arm to the printer with the door at any of the angles ``cells`` [deg]."""
+        return float(RT.watchdog_clearance(q, self.runner.printer, cells))
 
     def clearance_guard(self, q: np.ndarray) -> Violation | None:
-        """No point of the arm but the gripper's hand within clearance_m of the printer, with the door anywhere it may have
-        moved to since it was last seen."""
-        deg, t_known = self._door  # one tuple: the infer thread replaces it whole
-        age = self.now() - t_known
-        lo, hi = self.door_band(deg, age)
-        d = self.clearance(q, lo, hi)
+        """No point of the arm but the gripper's hand within clearance_m of the printer, with the door at any angle it may be
+        at while the arm runs its chunk (:class:`door_policy_runtime.DoorSpan`)."""
+        cells = self._guard  # the infer thread replaces it whole
+        d = self.clearance(q, cells)
         if d < self.cfg.clearance_m:
+            deg, t_known = self._door
             return Violation(
                 "clearance",
                 {
                     "clearance_m": d,
                     "limit_m": self.cfg.clearance_m,
                     "door_deg": deg,
-                    "door_band_deg": [round(lo, 1), round(hi, 1)],
-                    "door_age_s": round(age, 3),
+                    "door_band_deg": [float(cells[0]), float(cells[-1])],
+                    "door_may_deg": _ranges(cells),
+                    "door_age_s": round(self.now() - t_known, 3),
                     "point": "arm (flange, D415, wrist, forearm or elbow)",
                     "obstacle": "printer's case, AMS or door glass",
                     "source": "the door policy (policy.clearance_m)",
@@ -405,8 +411,27 @@ class DoorBackend(PolicyBackend):
             )
         return None
 
+    def _follow(self, q: np.ndarray, closure: float) -> None:
+        """Move where the door may be along the arm's path since the last observation."""
+        q0, c0 = self._span_at
+        self._span, _ = self._span.along(self.sweep, np.stack([q0, np.asarray(q, dtype=float)]), [c0, closure])
+        self._span_at = (np.asarray(q, dtype=float).copy(), closure)
+
+    def _plan(self, q: np.ndarray, closure: float, targets: np.ndarray | None = None, grip=()) -> None:
+        """The guard's door angles: wherever the door may be as the arm goes from ``q`` through ``targets``, the gripper held
+        at ``closure`` or going to its commands ``grip`` on the way to the first, widened by the printer pose's error."""
+        path = np.asarray(q, dtype=float)[None] if targets is None else np.vstack([q, targets])
+        _, ever = self._span.along(self.sweep, path, closure)
+        grip = np.array([self.closure(g) for g in grip])  # a command is where the reading goes
+        if len(grip) and np.abs(grip - closure).max() > 0.01:
+            ever |= self._span.along(self.sweep, path, np.r_[closure, grip])[1]
+        grow = round(RT.POSE_ERR_DEG / (RT.DOOR_CELLS[1] - RT.DOOR_CELLS[0]))
+        ever = np.convolve(ever, np.ones(2 * grow + 1), "same") > 0
+        self._guard = RT.DOOR_CELLS[ever] if ever.any() else RT.DOOR_CELLS  # nowhere is a contradiction: anywhere
+
     def reset(self) -> None:
         self._fresh = True  # the runner is reset at the first observation: it needs q
+        self._guard = RT.DOOR_CELLS
         self.steps = 0
         self.held_steps = 0
         for eye in self.eyes.values():
@@ -430,11 +455,20 @@ class DoorBackend(PolicyBackend):
 
     def begin(self, obs: Observation) -> None:
         """A new episode from this first observation (infer calls it; a test that feeds :meth:`sight` first calls it itself)."""
-        self.runner.reset(obs.q, self.closure(obs.gripper), self.clock(obs.t))
-        self._door = (
-            self.runner.door_estimate()[0],
-            obs.t,
-        )  # the episode starts with the door shut (the operator's check)
+        closure = self.closure(obs.gripper)
+        self.runner.reset(obs.q, closure, self.clock(obs.t))
+        # An opener starts with the door shut (the operator's check); a closer's door may be anywhere until it is seen.
+        deg = self.runner.door_estimate()[0]
+        self._door = (deg, -math.inf if self.runner.policy.close else obs.t)
+        q = np.asarray(obs.q, dtype=float).copy()
+        may = (
+            np.ones(len(RT.DOOR_CELLS), dtype=bool)
+            if self.runner.policy.close
+            else np.abs(RT.DOOR_CELLS - deg) <= RT.SIGHT_ERR_DEG
+        )
+        self._span = RT.DoorSpan.start(may, self.sweep.contacts(q[None], closure, closure)[0])
+        self._span_at = (q, closure)
+        self._plan(q, closure)
         self._fresh = False
 
     def infer(self, obs: Observation) -> ActionChunk:
@@ -444,10 +478,12 @@ class DoorBackend(PolicyBackend):
         closure = self.closure(obs.gripper)
         if self._fresh:
             self.begin(obs)
+        else:
+            self._follow(obs.q, closure)
         looks = self._look(obs)
         lo = obs.ft if obs.ft_min is None else obs.ft_min
         hi = obs.ft if obs.ft_max is None else obs.ft_max
-        step = run.step(RT.Sensors(obs.q, closure, obs.ft, lo, hi, self.clock(obs.t)), c.horizon, obs.held)
+        step = run.step(RT.Sensors(obs.q, closure, obs.ft, lo, hi, self.clock(obs.t), obs.qd), c.horizon, obs.held)
         deg = run.door_estimate()[0]
         if step.why:
             pose = step.checks.get("pose", {})
@@ -460,6 +496,7 @@ class DoorBackend(PolicyBackend):
             step.hold
         ):  # the start check: the arm rests at the start, so its own joints are the targets; the gripper as it is
             self.held_steps += 1
+            self._plan(obs.q, closure)
             info = {"hold": True, "held_steps": self.held_steps, "looks": looks, "checks": step.checks, "door_deg": deg}
             return ActionChunk(
                 np.tile(obs.q, (c.horizon, 1)),
@@ -469,13 +506,16 @@ class DoorBackend(PolicyBackend):
                 info,
             )
         self.steps += 1
+        self._plan(obs.q, closure, step.q_targets, step.gripper)
+        cells = self._guard
         info = {
             "x": step.x,
             "a": step.a,
             "closure": closure,
             "door_deg": deg,
             "door_age_s": obs.t - self._door[1],
-            "door_band_deg": list(self.door_band(deg, obs.t - self._door[1])),
+            "door_band_deg": [float(cells[0]), float(cells[-1])],
+            "door_may_deg": _ranges(cells),
             "handle_live": run.obs.handle_live,
             "looks": looks,
             "checks": step.checks,
@@ -501,7 +541,12 @@ class DoorBackend(PolicyBackend):
             if off is not None:
                 self.runner.note_frame(self.clock(t_capture), off)
         if v.accepted and eye.fuse:
-            self._door = (self.runner.door_estimate()[0], max(self._door[1], t_capture))
+            deg = self.runner.door_estimate()[0]
+            self._door = (deg, max(self._door[1], t_capture))
+            if self._span is not None:
+                # the door is within the sighting's angle, give or take what it moved since the capture
+                err = RT.SIGHT_ERR_DEG + self.cfg.guard_rate_deg_s * max(0.0, self.now() - t_capture)
+                self._span = self._span.seen(deg - err, deg + err)
         return v
 
     def _look(self, obs: Observation) -> dict[str, dict[str, Any]]:
@@ -541,6 +586,12 @@ class DoorBackend(PolicyBackend):
             tries, key=lambda t: t.get("off_circle_m") or math.inf
         )
         return {**out, **best}
+
+
+def _ranges(cells: np.ndarray) -> list[list[float]]:
+    """Door angles [deg] on :data:`door_policy_runtime.DOOR_CELLS` as [from, to] ranges."""
+    mask = np.isin(RT.DOOR_CELLS, cells)
+    return [[float(RT.DOOR_CELLS[a]), float(RT.DOOR_CELLS[b])] for a, b in RT._runs(mask)]
 
 
 def _sha256(path: Path) -> str:
