@@ -329,6 +329,12 @@ class Entity:
         del snapshot
         return {}
 
+    def extra_handles(self, model: newton.Model) -> dict[str, Any]:
+        """Meshes this entity has drawn that it is not made of, by name: ``DeformableHandle`` over particles that
+        only a renderer reads (inert, in no solver's island), published to the deformables table beside it."""
+        del model
+        return {}
+
     def handle(self, model: newton.Model) -> Any | None:
         """Where this entity landed, as the record everything downstream reads.
 

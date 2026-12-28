@@ -214,6 +214,10 @@ _PACKS: dict[str, tuple[str, tuple[str, ...]]] = {
         "cutting (the `cutting` kind: a block a knife parts, on the walk-on-spheres cage cutter)",
         ("CUTTING_50HZ", "CuttableMaterialSpec", "CuttableSpec", "KnifeSpec", "cuttable", "cuttables", "knife"),
     ),
+    "robosimstudio_materials.magnetic_plate": (
+        "a magnetic build plate (the `magnetic_plate` kind: a flexible steel sheet on a magnetic bed that a gripper peels off)",
+        ("MagneticPlateSpec", "magnetic_plate"),
+    ),
     "robosimstudio_materials.water": (
         "water (the `water` kind: a liquid that keeps its volume, on Genesis's SPH)",
         ("WATER_60HZ", "WaterMaterialSpec", "WaterSpec", "water"),
