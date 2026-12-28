@@ -1,0 +1,6 @@
+runs/*
+!runs/ppo_door_v9_ring/
+runs/ppo_door_v9_ring/*
+!runs/ppo_door_v9_ring/candidate_26400.pt
+*.out
+real_offline/
