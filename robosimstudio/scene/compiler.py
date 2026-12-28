@@ -1442,6 +1442,7 @@ def _build_handles(
             # to land in ``extras`` and be merely invisible, and would now be
             # classified correctly and crash on an attribute nothing declares.
             handles.meta.update(getattr(entity, "sidecar", None) or {})
+        handles.deformables.update(entity.extra_handles(model))
         made = entity.handle(model)
         if made is None:
             continue
