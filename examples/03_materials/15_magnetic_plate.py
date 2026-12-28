@@ -9,9 +9,11 @@ The plate is a proxy body of the sheet's own 0.26 kg that the pads really touch 
 friction) and that a weld holds to the pad with the stronger touch once they pinch it, up to what the pinch's
 friction can carry; behind it a Kirchhoff plate on a 25 x 25 node grid, in its own frame, holds the contact patch,
 bends, and feels the bed's magnet through a per-cell pressure that falls off with the gap. Its normal force and
-torque go onto the proxy body, so what the pads feel is read off their contacts and the weld, the way a force sensor
-behind them would: this script prints that reading beside the finite elements' own, as ``F`` (the lift force) and
-``tau`` (the moment at a sensor 161.6 mm behind the pads) against the 100 N and 5 N m the real sensor can carry.
+torque go onto the proxy body, and the sheet beside the pinch rests on the bottom pad's face, so what the pads feel
+is read off their contacts, the weld and the sheet's own push on them, the way a force sensor behind them would:
+this script prints that reading beside the finite elements' own (their force on the proxy body and their press on
+the pads), as ``F`` (the lift force) and ``tau`` (the moment at a sensor 161.6 mm behind the pads) against the 100 N
+and 5 N m the real sensor can carry.
 
 Every number about the plate and the magnet is a placeholder (``rss.magnetic_plate``'s docstring says
 which), chosen so the middle of the edge is out of reach of the sensor and a corner is within it.
@@ -45,8 +47,8 @@ PAD_TOP_Z = BED_TOP + THICK + PAD_HALF[2] + OPEN_GAP
 PAD_BOTTOM_Z = BED_TOP - PAD_HALF[2] - OPEN_GAP
 """Where the pads start: each a gap off its face of the plate."""
 GRIP_FORCE = 235.0
-"""Force limit on each pad's closing drive [N]: a 2F-85's strongest grip (it grips at 20 to 235 N). The pinch resists a
-moment of this times the pad's 7.9 mm depth about the edge, 1.86 N m; past that the plate turns in the pads."""
+"""Force limit on each pad's closing drive [N]: a 2F-85's strongest grip (it grips at 20 to 235 N). The sheet turns
+about the pinch line, so the pinch carries the lift and the pull in the plane, not a moment about the edge."""
 LEVER = 0.1616
 """From the pads to the sensor [m], as in the finite-element reference."""
 LIFT_SPEED = 0.02
@@ -195,9 +197,39 @@ def _weld_wrench(
         total[w, 3 + k] = total[w, 3 + k] + m[k]
 
 
+@wp.kernel
+def _sheet_wrench(
+    nobs: wp.array[int],
+    shape: wp.array2d[int],
+    pressed: wp.array2d[wp.spatial_vector],
+    is_pad_shape: wp.array[int],
+    body_q: wp.array[wp.transform],
+    top: int,
+    bot: int,
+    bpw: int,
+    total: wp.array2d[float],
+):
+    # One thread a world and shape the sheet touches in its own shape (its elements', not MuJoCo's): its push on a pad,
+    # about the pair's centre like the contacts' share. The press's moment is about the world's origin.
+    w, k = wp.tid()
+    if k >= nobs[w]:
+        return
+    if is_pad_shape[shape[w, k]] == 0:
+        return
+    sv = pressed[w, k]
+    f = wp.spatial_top(sv)
+    c = 0.5 * (
+        wp.transform_get_translation(body_q[top + w * bpw]) + wp.transform_get_translation(body_q[bot + w * bpw])
+    )
+    m = wp.spatial_bottom(sv) - wp.cross(c, f)
+    for i in range(3):
+        wp.atomic_add(total, w, i, f[i])
+        wp.atomic_add(total, w, 3 + i, m[i])
+
+
 class PadDrive:
-    """The two pads' drive and the force sensor behind them (their contacts with the plate and the weld), as stages of
-    the scene's own schedule."""
+    """The two pads' drive and the force sensor behind them (their contacts with the plate, the weld, and the sheet's own
+    push on them), as stages of the scene's own schedule."""
 
     def __init__(self, sim, where: np.ndarray, tilt_stiffness: float = 1000.0) -> None:
         import mujoco_warp as mjw
@@ -225,6 +257,12 @@ class PadDrive:
         self.is_plate = wp.array(
             [1 if s >= 0 and int(body_of[s]) == self.plate.body else 0 for s in shapes], dtype=int, device=self.device
         )
+        # MuJoCo's geoms above are one world's for all; the model's shapes, which the sheet's press names, are each
+        # world's own, on its own copy of the pads
+        every_pad = {b + w * self.bpw for w in range(self.nw) for b in pad_bodies}
+        self.pad_shapes = np.isin(body_of, list(every_pad))
+        """Per model shape: whether it is a pad's, in any world."""
+        self.is_pad_shape = wp.array(self.pad_shapes.astype(np.int32), dtype=int, device=self.device)
         data = self.solver.mjw_data
         cap = int(data.contact.geom.shape[0])
         self.ids = wp.array(np.arange(cap, dtype=np.int32), dtype=int, device=self.device)
@@ -300,11 +338,40 @@ class PadDrive:
             _weld_wrench, dim=self.nw, device=self.device,
             inputs=[self.plate.weld, state.body_q, self.top, self.bot, self.bpw, self.total],
         )  # fmt: skip
+        plate = self.plate
+        wp.launch(
+            _sheet_wrench, dim=(self.nw, plate.obstacle_shape.shape[1]), device=self.device,
+            inputs=[
+                plate.fe.nobs, plate.obstacle_shape, plate.obstacle_press, self.is_pad_shape, state.body_q, self.top,
+                self.bot, self.bpw, self.total,
+            ],
+        )  # fmt: skip
 
     def read(self, substeps: int) -> np.ndarray:
         """The pads' wrench from the plate over the last control step, ``(worlds, 6)``: force, then moment [N, N m]."""
         out = self.total.numpy() / substeps
         self.total.zero_()
+        return out
+
+    def elements(self) -> np.ndarray:
+        """What the finite elements put on the pads in the last physics step, ``(worlds, 6)`` as :meth:`read` gives it:
+        their force and torque on the plate body, which passes them on, and the sheet's press on the pads' faces."""
+        from scipy.spatial.transform import Rotation
+
+        plate = self.plate
+        rd, press = plate.readings(), plate.contacts()
+        q = self.sim.pipeline.state_0.body_q.numpy().reshape(self.nw, -1, 7)
+        out = np.zeros((self.nw, 6))
+        for w in range(self.nw):
+            turn = Rotation.from_quat(q[w, plate.body, 3:])
+            f = turn.apply([0.0, 0.0, rd["force"][w]])
+            centre = 0.5 * (q[w, self.top, :3] + q[w, self.bot, :3])
+            m = turn.apply([rd["torque_x"][w], rd["torque_y"][w], 0.0]) + np.cross(q[w, plate.body, :3] - centre, f)
+            shape = press["shape"][w]
+            on_pad = (shape >= 0) & self.pad_shapes[np.maximum(shape, 0)]
+            fp = press["pressed"][w][on_pad].sum(axis=0)
+            mp = press["pressed_moment"][w][on_pad].sum(axis=0) - np.cross(centre, fp)
+            out[w] = np.r_[f + fp, m + mp]
         return out
 
 
@@ -335,8 +402,6 @@ def build(num_worlds: int = 2):
 
 
 def main(tilt_stiffness: float = 1000.0, steps: int | None = None) -> None:
-    from scipy.spatial.transform import Rotation
-
     sim = build(2)
     where = np.array([0.0, -0.5 * SIDE + PAD_HALF[0] + 0.001])  # the middle of the front edge, a corner
     drive = PadDrive(sim, where, tilt_stiffness)
@@ -351,17 +416,13 @@ def main(tilt_stiffness: float = 1000.0, steps: int | None = None) -> None:
         if k % 5:
             continue
         rd = plate.readings()
+        fe = drive.elements()
         q = sim.pipeline.state_0.body_q.numpy().reshape(2, -1, 7)
         for w in range(2):
             z = q[w, plate.body, 2] - drive.plate_z
-            # the elements' force and moments on the plate, moved to the pads' centre, in world axes
-            turn = Rotation.from_quat(q[w, plate.body, 3:])
-            f = turn.apply([0.0, 0.0, rd["force"][w]])
-            centre = 0.5 * (q[w, drive.top, :3] + q[w, drive.bot, :3])
-            m = turn.apply([rd["torque_x"][w], rd["torque_y"][w], 0.0]) + np.cross(q[w, plate.body, :3] - centre, f)
-            f_pads, f_fe = -pw[w, 2], -f[2]
+            f_pads, f_fe = -pw[w, 2], -fe[w, 2]
             tau = float(np.hypot(-pw[w, 2] * LEVER - pw[w, 3], pw[w, 4]))
-            tau_fe = float(np.hypot(-f[2] * LEVER - m[0], m[1]))
+            tau_fe = float(np.hypot(-fe[w, 2] * LEVER - fe[w, 3], fe[w, 4]))
             print(
                 f"{(k + 1) * substeps * 2e-3:5.2f}  {w:5d}  {int(rd['mode'][w]):4d}  {1e3 * z:8.2f}  {f_pads:9.2f}  {f_fe:7.2f}  {tau:14.2f}  {tau_fe:12.2f}"
             )
