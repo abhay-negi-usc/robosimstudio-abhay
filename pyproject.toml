@@ -96,7 +96,11 @@ genesis = [
 # can. A checkout run through uv installs these without being asked -- the
 # `rtx` group below -- and a GPU without RT cores renders with `tiled` either
 # way (robosimstudio.solvers.render.choose_renderer).
-rtx = ["ovrtx==0.4.1.*", "ovstage==0.1.1.*", "usd-core", "pyglet"]
+# usd-core 26.5 or later: 26.3's UsdPhysics parser appends each collider to its
+# body from parallel workers without a lock, which corrupts the heap whenever a
+# body has more than ten colliders (the X1E printer's case has 11, its CAD case
+# 26) -- the intermittent aborts at a scene build or at exit. OpenUSD ed857d77c9.
+rtx = ["ovrtx==0.4.1.*", "ovstage==0.1.1.*", "usd-core>=26.5", "pyglet"]
 # USD scene import.
 usd = ["newton[importers]"]
 # The Feetech motor bus behind leader-arm teleoperation.

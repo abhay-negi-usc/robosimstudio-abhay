@@ -29,12 +29,14 @@ what is saved.
 Writes ``starts_scatter_casing.npz`` (the kept and repaired starts, with ``src``, ``status`` and ``offset``) and
 ``demo_clean_states_casing.npz`` (every row of the clean demo, the checked ones replaced by their held state, with a
 ``valid`` mask the part-way starts are drawn from). Each phase runs in its own process (Newton's USD import can abort
-at scene build, exit 134: the phase is run again) and caches its result in ``--work``.
+at scene build, exit 134: the phase is run again) and caches its result in ``--work``, by default a folder named for
+:func:`cache_key` (the stored states, the printer's and the casing's geometry), so a changed door is never served an old result.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import subprocess
 import sys
@@ -583,6 +585,27 @@ def report(args) -> None:
         print(f"  deepest pairs, as stored: {pairs.most_common(6)}")
 
 
+def cache_key(args) -> str:
+    """What the cached result depends on, hashed: the stored states it holds (their files' bytes), the printer's geometry and
+    placement (``printer_door``'s constants), the casing's (``door_env``'s), and the worlds and seed."""
+    import door_env as E
+    import printer_door
+
+    h = hashlib.sha256()
+    for path in (HERE / "demo_clean_states.npz", HERE / "starts_scatter.npz"):
+        h.update(path.name.encode() + path.read_bytes())
+    geometry = {
+        k: v
+        for k, v in sorted(vars(printer_door).items())
+        if k.isupper() and isinstance(v, (int, float, str, tuple, dict))
+    }
+    casing = {
+        k: v for k, v in sorted(vars(E).items()) if k.startswith("CASING_") and isinstance(v, (int, float, str, tuple))
+    }
+    h.update(repr((geometry, casing, args.worlds, args.seed)).encode())
+    return h.hexdigest()[:16]
+
+
 def run_phase(name: str, args) -> None:
     cmd = [
         sys.executable,
@@ -610,13 +633,20 @@ def run_phase(name: str, args) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", default="all", choices=("all", "ref", "casing", "write", "report"))
-    ap.add_argument("--work", type=Path, default=HERE / "runs" / "casing_starts")
+    ap.add_argument(
+        "--work",
+        type=Path,
+        default=None,
+        help="the cache (default: runs/casing_starts/<cache_key>, a new one per geometry)",
+    )
     ap.add_argument("--worlds", type=int, default=128)
     ap.add_argument("--seed", type=int, default=3)
     ap.add_argument("--check-only", action="store_true", help="casing phase: hold the states as stored and stop")
     args = ap.parse_args()
-    args.work.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(HERE))
+    if args.work is None:
+        args.work = HERE / "runs" / "casing_starts" / cache_key(args)
+    args.work.mkdir(parents=True, exist_ok=True)
     if args.phase == "ref":
         return phase_ref(args)
     if args.phase == "casing":

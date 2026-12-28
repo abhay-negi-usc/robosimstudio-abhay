@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import time
@@ -143,6 +144,12 @@ def main() -> None:
     ap.add_argument(
         "--demo-start-share", type=float, default=0.3, help="free: episodes started part-way along the demo"
     )
+    ap.add_argument(
+        "--demo",
+        default="",
+        help="free: a recorded demo (demos_1217/<name>.npz, <name>_states.npz) for the expert and the part-way starts; "
+        "empty is the clean demo; a resume carries the checkpoint's",
+    )
     ap.add_argument("--init-actor", default="", help="an actor (and its normaliser) to start from, e.g. bc_door.py's")
     ap.add_argument(
         "--init-from",
@@ -182,6 +189,29 @@ def main() -> None:
         "success rate over the last 10 updates is at least --ramp-floor (0: no ramp)",
     )
     ap.add_argument("--spread-ramp", type=int, default=0, help="the same for start_spread")
+    ap.add_argument(
+        "--wide-place",
+        type=float,
+        default=0.0,
+        help="free: the share of the wide range (door_env_free.WIDE_FILE: the printer's origin within its disc of the nominal "
+        "and its yaw within its range, where the arm reaches) each episode's printer is drawn from, 0 to 1, in place of the "
+        "ring's and PLACE_RANGE's draws. With --wide-ramp, where it starts (a resume of a wide run takes the checkpoint's)",
+    )
+    ap.add_argument("--wide-ramp", type=int, default=0, help="the same ramp as --ring-ramp, for wide_place")
+    ap.add_argument(
+        "--place-up",
+        type=float,
+        default=0.0,
+        help="free: the most each episode's printer is raised off the table [m] (0.05 at most), uniformly; with --wide-place "
+        "a placement the arm reaches at that height",
+    )
+    ap.add_argument(
+        "--view-start-share",
+        type=float,
+        default=0.0,
+        help="free, with --wide-place: the share of fresh starts at the real cell's start (the canonical start, not turned "
+        "with the printer; no spread)",
+    )
     ap.add_argument(
         "--ramp-floor",
         type=float,
@@ -350,6 +380,13 @@ def main() -> None:
         "40 s caps one that has not shut. Not with --release",
     )
     ap.add_argument(
+        "--close-after-share",
+        type=float,
+        default=0.0,
+        help="with --close: the share of episodes that start with the door shut and the fingertip out "
+        "(make_after_starts.py's starts_after.npz); --close-start-share is of the rest",
+    )
+    ap.add_argument(
         "--close-start-share",
         type=float,
         default=0.0,
@@ -370,6 +407,85 @@ def main() -> None:
         help="with --close: one more actor input, 1 when the door is at or under "
         "0.75 deg and 0 when not (a wired door switch read by the controller); half the episodes read it one policy "
         "step late. The critic's input takes it too. Resume from a checkpoint widened by widen_shut.py",
+    )
+    ap.add_argument(
+        "--closed-deg",
+        type=float,
+        default=0.75,
+        help="with --close: the door at or under this angle [deg] is closed (the closing stage pays down to it; the way out, the "
+        "press on the door and the finish start there)",
+    )
+    ap.add_argument(
+        "--confirm-sightings",
+        type=int,
+        default=0,
+        help="with --close: the finish also waits for this many camera sightings from separate steps, each reading the door at "
+        "or under --confirm-deg, taken while the door was closed; 0 is off",
+    )
+    ap.add_argument(
+        "--confirm-deg",
+        type=float,
+        default=-1.0,
+        help="with --confirm-sightings: the most a sighting may read the door's angle [deg]; -1 is --closed-deg",
+    )
+    ap.add_argument(
+        "--step-points",
+        type=float,
+        default=0.0,
+        help="points taken every policy step (a cost on time); 0 is off",
+    )
+    ap.add_argument(
+        "--shut-points",
+        type=float,
+        default=0.0,
+        help="--close: points, once, for the door's closing (the sim's angle at or under --closed-deg); 0 is off",
+    )
+    ap.add_argument(
+        "--press-free-n",
+        type=float,
+        default=E.DOOR_FREE_N,
+        help="the tool's press on the door after it has opened (--close: shut) costs only past this [N]",
+    )
+    ap.add_argument(
+        "--press-points",
+        type=float,
+        default=0.0,
+        help="--close: points for a light press on the shut door (--press-pay-n, the wrist's torque under "
+        "PRESS_TAU), a PRESS_HOLD_STEPS-th a step, at most this many an episode; a press up to --press-free-n does not "
+        "cost the finish; 0 is off",
+    )
+    ap.add_argument(
+        "--press-pay-n",
+        type=float,
+        nargs=2,
+        default=list(E.PRESS_BAND_N),
+        metavar=("LO", "HI"),
+        help="--press-points: the press on the shut door that pays [N]; under --press-free-n leaves a gap that neither "
+        "pays nor costs",
+    )
+    ap.add_argument(
+        "--look-points",
+        type=float,
+        default=0.0,
+        help="--close --env free --aware: points, the best so far, for how squarely the wrist camera faces the handle once "
+        "the door has closed and the fingertip is out; 0 is off",
+    )
+    ap.add_argument(
+        "--wrist-near",
+        type=float,
+        default=0.20,
+        help="--env free: the nearest the wrist camera finds the handle [m, along its view] (the real detector: 0.17)",
+    )
+    ap.add_argument(
+        "--finger-mask",
+        action="store_true",
+        help="--env free: the wrist camera misses the handle where the gripper's fingers block its image",
+    )
+    ap.add_argument(
+        "--abs-obs",
+        action="store_true",
+        help="free, with --aware: the actor's input as absolute positions in the base frame (door_env_free.ABS_OBS, 75) in "
+        "place of the hand-relative ones and the distances to the printer; the critic's is unchanged",
     )
     ap.add_argument(
         "--grip-comp",
@@ -505,6 +621,8 @@ def main() -> None:
         ap.error("--close-door-max needs --close")
     if args.shut_input and not args.close:
         ap.error("--shut-input needs --close")
+    if args.abs_obs and not (args.env == "free" and args.aware):
+        ap.error("--abs-obs needs --env free and --aware")
 
     out = HERE / "runs" / args.name
     out.mkdir(parents=True, exist_ok=True)
@@ -526,6 +644,8 @@ def main() -> None:
             if args.resume
             else 0.0
         )
+    if not args.demo and args.resume:  # a resume carries the checkpoint's demo on
+        args.demo = torch.load(args.resume, map_location="cpu", weights_only=False)["settings"]["args"].get("demo", "")
     table_clear = args.table_clear
     if table_clear < 0:  # a resume carries the checkpoint's on (one saved before it was a setting has it off)
         table_clear = (
@@ -572,10 +692,27 @@ def main() -> None:
             square_table=args.square_table,
             casing_foam=args.casing_foam,
             upeak_cap=args.upeak_cap,
+            wide_place=args.wide_place,
+            place_up=args.place_up,
+            view_start_share=args.view_start_share,
             close=args.close,
             close_start_share=args.close_start_share,
+            close_after_share=args.close_after_share,
             close_door_max=args.close_door_max,
             shut_input=args.shut_input,
+            abs_obs=args.abs_obs,
+            closed_deg=args.closed_deg,
+            confirm_sightings=args.confirm_sightings,
+            confirm_deg=None if args.confirm_deg < 0 else args.confirm_deg,
+            step_points=args.step_points,
+            shut_points=args.shut_points,
+            look_points=args.look_points,
+            press_free_n=args.press_free_n,
+            press_points=args.press_points,
+            press_pay_n=tuple(args.press_pay_n),
+            wrist_near=args.wrist_near,
+            finger_mask=args.finger_mask,
+            demo=args.demo or None,
         )
     else:
         env = E.DoorFleet(
@@ -764,9 +901,12 @@ def main() -> None:
                     "START_TRIES",
                     "START_CLEARANCE",
                     "SELF_PAIR_GAP",
-                    "RING_RADIUS",
                 )
             }
+        settings["RING_RADIUS"] = env.ring_radius  # a ring, spread or wide checkpoint's target annulus
+        if args.wide_place > 0 or args.wide_ramp > 0:  # which reach set the run drew its printers from
+            settings["WIDE_FILE"] = F.WIDE_FILE.name
+            settings["WIDE_FILE_SHA256"] = hashlib.sha256(F.WIDE_FILE.read_bytes()).hexdigest()
         if env.actuation:
             settings |= {
                 k: getattr(F, k)
@@ -831,11 +971,17 @@ def main() -> None:
     if args.resume and "place_scale" in ck and hasattr(env, "place_scale"):
         env.place_scale = ck["place_scale"]
     if args.resume and args.env == "free":  # the ramps carry on from the checkpoint's; a fixed value given wins over it
-        for name, ramp in (("ring_scale", args.ring_ramp), ("start_spread", args.spread_ramp)):
+        for name, ramp in (
+            ("ring_scale", args.ring_ramp),
+            ("start_spread", args.spread_ramp),
+            ("wide_place", args.wide_ramp),
+        ):
             if name in ck:
                 setattr(env, name, float(ck[name]))
             if getattr(args, name) > 0 and ramp <= 0:
                 setattr(env, name, getattr(args, name))
+        if env.wide_place > 0:  # the wide range takes the ring's place
+            env.ring_scale = 0.0
     ramp_hist: list[tuple[int, int]] = []
     """Per update: episodes finished and how many succeeded, for the ramps' success rate over the last 10 updates."""
     place_window: list[bool] = []
@@ -908,6 +1054,11 @@ def main() -> None:
         "rs_door_push_mean",
         "ring_scale",
         "start_spread",
+        "wide_place",
+        "wide_far_success",
+        "wide_high_success",
+        "wide_turn_success",
+        "view_success",
         "radial_cm_mean",
         "turn_deg_abs",
         "pan_deg_abs",
@@ -923,6 +1074,9 @@ def main() -> None:
         "handoff_episodes",
         "handoff_cleared_rate",
         "fresh_cleared_rate",
+        "after_episodes",
+        "after_cleared_rate",
+        "pressed_rate",
     ]
     if env.table_clear > 0:
         fields += ["table_clear_points", "table_clear_rate", "table_clear_steps", "tool_low_mm"]
@@ -987,6 +1141,10 @@ def main() -> None:
             "ca": [],
             "radial": [],
             "turn": [],
+            "wide_d": [],
+            "wide_yaw": [],
+            "wide_up": [],
+            "view": [],
             "pan": [],
             "fell": [],
             "rts": [],
@@ -1005,6 +1163,8 @@ def main() -> None:
             "slam": [],
             "reopen": [],
             "handoff": [],
+            "after": [],
+            "pressed": [],
         }
         rs_done = {"released": [], "failed": [], "rto": [], "rel_s": [], "dpush": []}
         tclear: dict[str, list[float]] = {"points": [], "steps": [], "low": []}
@@ -1068,6 +1228,8 @@ def main() -> None:
                         finished["slam"].append(float(info["slam_dps"][w]))
                         finished["reopen"].append(bool(info["reopened"][w]))
                         finished["handoff"].append(bool(info["close_start"][w]))
+                        finished["after"].append(bool(info["after_start"][w]))
+                        finished["pressed"].append(bool(info["pressed"][w]))
                     finished["kicks"].append(float(info["kicks"][w]))
                     finished["losses"].append(float(info["contact_losses"][w]))
                     finished["shut"].append(float(info["shut_share"][w]))
@@ -1081,6 +1243,10 @@ def main() -> None:
                         finished["turn"].append(float(info["ring_turn"][w]))
                         finished["pan"].append(float(info["start_pan"][w]))
                         finished["fell"].append(bool(info["start_fell_back"][w]))
+                        finished["wide_d"].append(float(np.hypot(info["world_dx"][w], info["world_dy"][w])))
+                        finished["wide_yaw"].append(float(abs(info["world_dyaw"][w])))
+                        finished["wide_up"].append(float(info["world_dz"][w]))
+                        finished["view"].append(bool(info["view_start"][w]))
                     if "real_true_success" in info:
                         finished["rts"].append(bool(info["real_true_success"][w]))
                         finished["rov"].append(bool(info["real_over"][w]))
@@ -1233,6 +1399,17 @@ def main() -> None:
             "value_loss": v_loss_mean,
             "ring_scale": getattr(env, "ring_scale", 0.0),
             "start_spread": getattr(env, "start_spread", 0.0),
+            "wide_place": getattr(env, "wide_place", 0.0),
+            "wide_far_success": _rate(finished["success"], np.array(finished["wide_d"]) >= 0.2)
+            if finished["wide_d"]
+            else float("nan"),
+            "wide_high_success": _rate(finished["success"], np.array(finished["wide_up"]) >= 0.035)
+            if finished["wide_up"]
+            else float("nan"),
+            "wide_turn_success": _rate(finished["success"], np.array(finished["wide_yaw"]) >= math.radians(20))
+            if finished["wide_yaw"]
+            else float("nan"),
+            "view_success": _rate(finished["success"], finished["view"]) if finished["view"] else float("nan"),
             "radial_cm_mean": float(np.mean(finished["radial"])) * 100 if finished["radial"] else float("nan"),
             "turn_deg_abs": float(np.degrees(np.mean(np.abs(finished["turn"])))) if finished["turn"] else float("nan"),
             "pan_deg_abs": float(np.degrees(np.mean(np.abs(finished["pan"])))) if finished["pan"] else float("nan"),
@@ -1247,6 +1424,8 @@ def main() -> None:
         }
         if args.close:
             hand = np.array(finished["handoff"], dtype=bool)
+            after = np.array(finished["after"], dtype=bool)
+            fresh = ~hand & ~after
             row |= {
                 "shut_rate": float(np.mean(finished["closed"])) if k else float("nan"),
                 "cleared_rate": float(np.mean(finished["cleared"])) if k else float("nan"),
@@ -1261,7 +1440,10 @@ def main() -> None:
                 "reopen_rate": float(np.mean(finished["reopen"])) if k else float("nan"),
                 "handoff_episodes": int(hand.sum()),
                 "handoff_cleared_rate": _rate(finished["cleared"], hand) if hand.any() else float("nan"),
-                "fresh_cleared_rate": _rate(finished["cleared"], ~hand) if (~hand).any() else float("nan"),
+                "fresh_cleared_rate": _rate(finished["cleared"], fresh) if fresh.any() else float("nan"),
+                "after_episodes": int(after.sum()),
+                "after_cleared_rate": _rate(finished["cleared"], after) if after.any() else float("nan"),
+                "pressed_rate": float(np.mean(finished["pressed"])) if k else float("nan"),
             }
         if env.table_clear > 0:
             row |= {
@@ -1295,6 +1477,7 @@ def main() -> None:
             "half_adapt": half_adapt,
             "ring_scale": getattr(env, "ring_scale", 0.0),
             "start_spread": getattr(env, "start_spread", 0.0),
+            "wide_place": getattr(env, "wide_place", 0.0),
             "table_clear": env.table_clear,
             "square_table": env.square_table,
         }
@@ -1310,7 +1493,11 @@ def main() -> None:
         ]
         if it % 10 == 0 and len(recent) >= 256:
             key = (
-                float(getattr(env, "ring_scale", 0.0) + getattr(env, "start_spread", 0.0)),
+                float(
+                    getattr(env, "ring_scale", 0.0)
+                    + getattr(env, "start_spread", 0.0)
+                    + getattr(env, "wide_place", 0.0)
+                ),
                 float(getattr(env, "place_scale", 0.0)),
                 round(float(getattr(env, "act_blend", 1.0)), 2),
                 float(np.mean([r[0] for r in recent])),
@@ -1451,6 +1638,8 @@ def main() -> None:
                 env.ring_scale = min(1.0, env.ring_scale + 1.0 / args.ring_ramp)
             if args.spread_ramp > 0 and hasattr(env, "start_spread"):
                 env.start_spread = min(1.0, env.start_spread + 1.0 / args.spread_ramp)
+            if args.wide_ramp > 0 and hasattr(env, "wide_place"):
+                env.wide_place = min(1.0, env.wide_place + 1.0 / args.wide_ramp)
         # The printer's placement: past the true success rate asked, it is moved further each episode.
         if it - start_iter >= args.critic_warmup:
             place_window = (place_window + finished["true_success"])[-256:]

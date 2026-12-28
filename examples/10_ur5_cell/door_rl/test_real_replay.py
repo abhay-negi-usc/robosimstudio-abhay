@@ -70,7 +70,7 @@ def backend_for(meta: dict, start_check: bool = False):
     import door_backend as B
 
     be = B.DoorBackend(
-        checkpoint=CKPT,
+        tasks=L.tasks(CKPT),
         printer=p,
         cameras=cams,
         time_scale=float(md["time_scale"]),
@@ -114,7 +114,7 @@ def replay(run: Path) -> dict | None:
             q=np.asarray(c["obs_q"]),
             gripper=c["obs_gripper"],
             wrench=None,
-            prompt="",
+            prompt=be.task,
             t=t,
             ft=ticks["ft"][k],
             qd=ticks["qd"][k],
