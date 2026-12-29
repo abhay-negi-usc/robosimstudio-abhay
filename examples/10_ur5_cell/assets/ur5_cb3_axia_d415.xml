@@ -14,10 +14,15 @@
   otherwise sag the 1.66 kg tool by about a degree at the shoulder.
 
   The tool stack (UR5 flange -> printed coupler -> ATI Axia80-M8 -> flange mount
-  -> D415 bracket -> Robotiq mount) is primitives sized from the as-built CAD's
-  bounds in the flange frame, not the CAD itself (9 MB, and only its envelope
-  matters here). The 2F-85 is not in this file: the example bolts the registered
-  `robotiq_2f85_menagerie` hand on 81.55 mm along the flange, turned a half turn.
+  -> D415 bracket -> Robotiq mount): the coupler, the sensor and the two mounts are
+  cylinders sized from the as-built CAD's bounds in the flange frame; the D415's
+  bracket is three convex pieces of the CAD (the disc on the flange, the arm out
+  from it, the cradle the camera is screwed to) and the D415 its convex hull,
+  built by tool_meshes.py (assets/tool). The bracket's bounding box stood in for
+  it until 2026-12-28: 223 cm3 against the part's 51, and 55 mm past it on the
+  side away from the camera. The 2F-85 is not
+  in this file: the example bolts the registered `robotiq_2f85_menagerie` hand on
+  81.55 mm along the flange, turned a half turn.
 
   Meshes: ros-industrial/universal_robot ur_description, BSD (assets/ur5/LICENSE).
 -->
@@ -45,6 +50,10 @@
     <mesh name="ur5_wrist1" file="ur5/wrist1.stl"/>
     <mesh name="ur5_wrist2" file="ur5/wrist2.stl"/>
     <mesh name="ur5_wrist3" file="ur5/wrist3.stl"/>
+    <mesh name="realsense_flangemount_disc" file="tool/realsense_flangemount_disc.stl"/>
+    <mesh name="realsense_flangemount_arm" file="tool/realsense_flangemount_arm.stl"/>
+    <mesh name="realsense_flangemount_cradle" file="tool/realsense_flangemount_cradle.stl"/>
+    <mesh name="d415" file="tool/d415.stl"/>
   </asset>
 
   <worldbody>
@@ -81,13 +90,13 @@
                   <geom name="ts_mount" class="tool" size="0.039 0.014" pos="0 0 0.014" rgba="0.85 0.85 0.82 1"/>
                   <geom name="axia80" class="tool" size="0.041 0.0127" pos="0 0 0.0407"/>
                   <geom name="axia_flangemount" class="tool" size="0.041 0.0095" pos="0 0 0.0629" rgba="0.2 0.2 0.22 1"/>
-                  <geom name="realsense_flangemount" class="tool" type="box" size="0.06075 0.04985 0.00925"
-                        pos="0.02325 -0.01235 0.07905" rgba="0.2 0.2 0.22 1"/>
+                  <geom name="realsense_flangemount_disc" class="tool" type="mesh" mesh="realsense_flangemount_disc" rgba="0.2 0.2 0.22 1"/>
+                  <geom name="realsense_flangemount_arm" class="tool" type="mesh" mesh="realsense_flangemount_arm" rgba="0.2 0.2 0.22 1"/>
+                  <geom name="realsense_flangemount_cradle" class="tool" type="mesh" mesh="realsense_flangemount_cradle" rgba="0.2 0.2 0.22 1"/>
                   <geom name="robotiq_mount" class="tool" size="0.0375 0.00695" pos="0 0 0.08435" rgba="0.2 0.2 0.22 1"/>
                   <!-- The D415's body. Its RGB sensor is the wrist camera, placed by the hand-eye
                        calibration in the example rather than here. -->
-                  <geom name="d415" class="tool" type="box" size="0.0497 0.0134 0.01205"
-                        pos="0.035 -0.0717 0.08295" rgba="0.12 0.12 0.13 1"/>
+                  <geom name="d415" class="tool" type="mesh" mesh="d415" rgba="0.12 0.12 0.13 1"/>
                 </body>
               </body>
             </body>

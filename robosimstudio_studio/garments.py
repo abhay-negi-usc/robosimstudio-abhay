@@ -659,6 +659,7 @@ class ViewerStudio(newton.viewer.ViewerViser):
         self._sheets: list[GarmentVisual] = []
         self._tubes: list[GarmentVisual] = []
         self._points: list[GarmentVisual] = []
+        self._loose: list[GarmentVisual] = []
         self._garment_style: str = "fluffy"
         self._garment_nodes: dict[str, Any] = {}
         self._garment_hidden: dict[str, bool] = {}
@@ -717,6 +718,10 @@ class ViewerStudio(newton.viewer.ViewerViser):
         self._sheets = [g for g in self._garments if not (g.is_tube or g.is_points)]
         self._tubes = [g for g in self._garments if g.is_tube]
         self._points = [g for g in self._garments if g.is_points]
+        # a sheet whose triangles only its handle holds (the magnetic plate's drawn sheet): the model's single mesh
+        # lacks it, so like a tube it is drawn as its own in every style
+        tris = self.model.tri_indices.numpy() if self.model is not None and self.model.tri_count else ()
+        self._loose = [g for g in self._sheets if not np.isin(g.particles, tris).all()]
         self._leftover_faces = None
         if self.model is None or not self.model.tri_count or not self._garments:
             return
@@ -767,7 +772,7 @@ class ViewerStudio(newton.viewer.ViewerViser):
         self._retire_pbr_nodes()
         clear_glb_cache()
         self._retire_garment_nodes()
-        self._garments, self._sheets, self._tubes, self._points = [], [], [], []
+        self._garments, self._sheets, self._tubes, self._points, self._loose = [], [], [], [], []
         self._leftover_faces = None
         self._host_shape_color = None
         super().clear_model()
@@ -1107,7 +1112,7 @@ class ViewerStudio(newton.viewer.ViewerViser):
     # ------------------------------------------------------------------- draw
     def _log_triangles(self, state) -> None:
         model = self.model
-        if model is None or not (model.tri_count or self._tubes or self._points):
+        if model is None or not (model.tri_count or self._tubes or self._points or self._loose):
             return
         hidden = not self.show_triangles or self._layer_force_hidden()
         # The sheets on the viewer's own single mesh: nothing declared, or asked for.
@@ -1116,7 +1121,7 @@ class ViewerStudio(newton.viewer.ViewerViser):
             self._log_triangles_flat(state, hidden)
         # A tube and a particle body have no triangles in the model, so the
         # flat draw cannot stand in for them: they are drawn in every style.
-        own = self._tubes + self._points
+        own = self._tubes + self._points + self._loose
         if flat and not own:
             return
 

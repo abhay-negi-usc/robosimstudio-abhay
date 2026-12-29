@@ -12,8 +12,9 @@ the twin was:
   at in the recorded runs -- or on any robot stop. The twin then mirrors the
   joints the arm measured.
 * **Gripper.** Open and close go to the Robotiq over Modbus, and wait for it to
-  stop. ``robot.get_gripper`` reads the hand, not the twin: the twin's cube is
-  parked out of reach, so only the real jaws can say they hold something.
+  stop. ``robot.get_gripper`` reads the hand, not the twin: the twin's object is
+  parked out of reach, so only the real jaws can say they hold something. A
+  close the Robotiq ends without contact reads as fully shut.
 * **Seeing.** ``robot.get_observation``'s wrist block is the D415's latest frame
   taken after the arm came to rest, posed by the measured joints through UR's DH
   and the hand-eye solve -- not by the twin.
@@ -23,14 +24,17 @@ Everything device-side is ur5-VLA's own code (``RTDEArm``, ``RobotiqGripper``,
 from its checkout, so this drives the cell through the plumbing that collected
 its datasets.
 
-``dry_run`` connects the arm receive-only and the gripper read-only: nothing
-moves, every motion is safety-checked and printed, the twin carries it out, and
-the camera is the real one at the real arm's pose.
+``dry_run`` connects the gripper read-only and only prints the graph's motions:
+every one is safety-checked and printed, the twin carries it out, and the
+camera is the real one at the real arm's pose. The arm is receive-only too,
+unless ``look`` asks for its control so :meth:`Hardware.go_look` can first
+take it to the look pose.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import math
 import sys
@@ -82,6 +86,86 @@ def import_ur5vla(root: Path):
     }
 
 
+class Recorder:
+    """What a real run did, for debugging it afterwards: ``--record`` in ``run_real.py``.
+
+    Under ``root``:
+
+    * ``events.jsonl`` -- one line per thing done or seen, in order, each with
+      ``t`` (seconds since the recorder opened) and ``kind``;
+    * ``frames/NNN_<tag>.png`` and ``.npz`` -- the wrist D415's colour, and its
+      depth [m], camera pose (4x4, world), joints [rad] and flange (work frame)
+      beside it: every frame the graph looked at (``observe``), and one just
+      before and just after every gripper motion (``grip_before``,
+      ``grip_after``), where the camera sees the fingers over what they close on;
+    * ``moves/NNN.npz`` -- every ``moveJ``: target and measured joints, and the
+      joints and the Axia80 wrench sampled through it (``t``, ``q``, ``wrench``).
+
+    The gripper's readings through each motion are in the events
+    (``grip_poll``): position, motion, object detected, current, fault.
+    """
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        (self.root / "frames").mkdir(parents=True, exist_ok=True)
+        (self.root / "moves").mkdir(parents=True, exist_ok=True)
+        self.t0 = time.monotonic()
+        self.frames = 0
+        self.moves = 0
+        self._log = open(self.root / "events.jsonl", "a")  # open for the run; close() closes it
+
+    def event(self, kind: str, **fields) -> None:
+        line = {"t": round(time.monotonic() - self.t0, 4), "kind": kind}
+        line.update({k: _plain(v) for k, v in fields.items()})
+        self._log.write(json.dumps(line) + "\n")
+        self._log.flush()
+
+    def frame(self, tag: str, frame, *, q, T_world_cam, flange_work) -> str:
+        from PIL import Image
+
+        name = f"{self.frames:03d}_{tag}"
+        self.frames += 1
+        Image.fromarray(np.asarray(frame.rgb)).save(self.root / "frames" / f"{name}.png")
+        np.savez_compressed(
+            self.root / "frames" / f"{name}.npz",
+            rgb=np.asarray(frame.rgb),
+            depth=np.asarray(frame.depth, dtype=np.float32),
+            T_world_cam=np.asarray(T_world_cam),
+            q=np.asarray(q),
+            flange_work=np.asarray(flange_work),
+        )
+        self.event("frame", tag=tag, file=f"frames/{name}", q_deg=np.degrees(q), flange_work=flange_work)
+        return name
+
+    def move(self, q_to, q_at, samples) -> None:
+        name = f"{self.moves:03d}"
+        self.moves += 1
+        t = np.array([s[0] - self.t0 for s in samples]) if samples else np.zeros(0)
+        q = np.array([s[1] for s in samples]) if samples else np.zeros((0, 6))
+        w = np.array([s[2] if s[2] is not None else [np.nan] * 6 for s in samples]) if samples else np.zeros((0, 6))
+        np.savez_compressed(self.root / "moves" / f"{name}.npz", q_to=q_to, q_at=q_at, t=t, q=q, wrench=w)
+        peak = float(np.nanmax(np.linalg.norm(w[:, :3], axis=1))) if len(w) and np.isfinite(w).any() else None
+        self.event(
+            "move", file=f"moves/{name}", q_to_deg=np.degrees(q_to), q_at_deg=np.degrees(q_at), peak_force_n=peak
+        )
+
+    def close(self) -> None:
+        self._log.close()
+
+
+def _plain(v):
+    """A value as JSON can hold it."""
+    if isinstance(v, np.ndarray):
+        return np.round(v.astype(float), 5).tolist()
+    if isinstance(v, (np.floating, np.integer)):
+        return v.item()
+    if isinstance(v, (list, tuple)):
+        return [_plain(x) for x in v]
+    if dataclasses.is_dataclass(v):
+        return {k: _plain(x) for k, x in dataclasses.asdict(v).items()}
+    return v
+
+
 @dataclass
 class Hardware:
     """The cell's devices, opened from ur5-VLA's own config.
@@ -90,15 +174,25 @@ class Hardware:
         root: The ur5-VLA checkout.
         config: Its config file, relative to ``root``. ``engineered.yaml`` carries
             the joint and workspace boxes the cube skill runs inside.
-        dry_run: Receive-only arm and read-only gripper: nothing can move.
+        dry_run: Read-only gripper, and the graph's motions only printed.
         use_ft: Open the Axia80. Without it there is no contact stop, so a run
             that moves the arm requires it unless this is False on purpose.
+        look: Connect the arm's control even on a dry run, so :meth:`go_look`
+            can take it to the look pose. Without it a dry run's arm is
+            receive-only: nothing can move it.
     """
 
     root: Path
     config: str = "configs/engineered.yaml"
     dry_run: bool = True
     use_ft: bool = True
+    look: bool = False
+    recorder: Recorder | None = None
+    tcp_floor: float | None = 0.001
+    """Refuse a target whose tool centre (ur5-VLA's ``safety.tcp_offset_m``, xyz in
+    the flange frame) is below this base-frame height [m], or ``None`` for no floor. The
+    controller's own safety plane sits at base z = 0 here: a cable grasp whose
+    tool centre was planned at +0.1 mm was protective-stopped 0.9 mm short of it."""
 
     def open(self) -> Hardware:
         m = self.m = import_ur5vla(self.root)
@@ -116,7 +210,7 @@ class Hardware:
             )
 
         self.arm = m["RTDEArm"](cfg.robot)
-        self.arm.connect(receive_only=self.dry_run)
+        self.arm.connect(receive_only=self.dry_run and not self.look)
         self.gripper = m["RobotiqGripper"](cfg.gripper)
         try:
             self.gripper.connect(read_only=self.dry_run)
@@ -185,43 +279,93 @@ class Hardware:
             # The sensor's wrench, as ur5-VLA's loop merges it: else the force limits read the
             # CB3's joint-current estimate.
             state = dataclasses.replace(state, ft=self.ft.wrench(), ft_range=self.ft.rated_range())
-        # A dry run's arm is receive-only, so no control script runs: check the robot itself.
-        condition = self.safety.robot_condition if self.dry_run else self.safety.check_state
+        # A receive-only arm runs no control script: check the robot itself.
+        condition = self.safety.robot_condition if self.dry_run and not self.look else self.safety.check_state
         violation = condition(state) or self.safety.check_command(q_to, q_to)
         violation = violation or self.safety.check_path(state.q, q_to)
         if violation is not None:
             raise RuntimeError(f"refused: {self.describe(violation)}")
+        if self.tcp_floor is not None:
+            T = self.fk(np.asarray(q_to, dtype=np.float64))
+            offset = np.asarray(self.cfg.safety.tcp_offset_m, dtype=np.float64)  # xyz in the flange frame
+            tcp_z = float((T[:3, :3] @ offset + T[:3, 3])[2])
+            if tcp_z < self.tcp_floor:
+                raise RuntimeError(
+                    f"refused: the tool centre would go to base z {tcp_z * 1000:+.1f} mm, under the "
+                    f"{self.tcp_floor * 1000:+.1f} mm floor kept above the robot's safety plane (base z 0); "
+                    "raise --above-table, or lower the plane on the pendant and --tcp-floor-mm with it"
+                )
 
     def move_j(self, q_to: np.ndarray, speed_deg_s: float, accel_deg_s2: float, contact_n: float) -> np.ndarray:
         """One guarded ``moveJ``; returns the measured joints at rest."""
         rtde = self.arm._c  # ur_rtde's control interface: the async moveJ and stopJ live there
         if not rtde.moveJ([float(v) for v in q_to], math.radians(speed_deg_s), math.radians(accel_deg_s2), True):
             raise RuntimeError("moveJ refused (robot stopped, or the target is outside its limits)")
+        samples = []
         try:
             while rtde.getAsyncOperationProgress() >= 0:
                 state = self.arm.read_state()
                 if state.protective_stop or state.emergency_stop:
                     raise RuntimeError(f"the robot stopped (safety mode {state.safety_mode})")
-                force = self.force()
+                wrench = None if self.ft is None else self.ft.wrench()
+                if self.recorder is not None:
+                    samples.append((time.monotonic(), np.asarray(state.q, dtype=float), wrench))
+                force = None if wrench is None else float(np.linalg.norm(np.asarray(wrench)[:3]))
                 if force is not None and force > contact_n:
                     raise RuntimeError(f"contact: {force:.1f} N on the Axia80, over {contact_n:.0f} N")
                 time.sleep(0.01)
-        except BaseException:
+        except BaseException as exc:
             rtde.stopJ(math.radians(2 * accel_deg_s2))
+            if self.recorder is not None:
+                self.recorder.event("move_stopped", reason=str(exc))
+                self.recorder.move(np.asarray(q_to), self.q(), samples)
             raise
-        return self.q()
+        q_at = self.q()
+        if self.recorder is not None:
+            self.recorder.move(np.asarray(q_to), q_at, samples)
+        return q_at
 
-    def grip(self, closed: float) -> float:
-        """Command the 2F-85 (0 open .. 1 closed) and wait for it to stop; returns the closed reading."""
+    def go_look(self, speed_deg_s: float, accel_deg_s2: float, contact_n: float, confirm=None) -> bool:
+        """Take the arm to ``cell.HOME_Q`` (ur5-VLA's ``cube_look``) unless it is within 0.5 degrees.
+
+        One ``moveJ``, checked and guarded as the graph's are, and asked first
+        when ``confirm`` is given. Returns whether the arm moved.
+        """
+        goal = np.asarray(cell.HOME_Q, dtype=np.float64)
+        far = float(np.degrees(np.max(np.abs(goal - self.q()))))
+        if far < 0.5:
+            print("arm already at cube_look")
+            return False
+        if self.dry_run and not self.look:
+            raise RuntimeError("the arm is receive-only; open Hardware with look=True to move it to cube_look")
+        self.check(goal)
+        what = f"moveJ {far:.1f} deg (largest joint) to cube_look"
+        if confirm is not None and not confirm(what):
+            raise RuntimeError(f"operator refused: {what}")
+        print(what)
+        self.move_j(goal, speed_deg_s, accel_deg_s2, contact_n)
+        return True
+
+    def grip(self, closed: float) -> tuple[float, str]:
+        """Command the 2F-85 (0 open .. 1 closed) and wait for it to stop.
+
+        Returns the closed reading and how it stopped: ``"at target"``, or
+        ``"contact while closing"`` when the fingers stopped on something first
+        (the Robotiq's own object detection, gOBJ).
+        """
         self.gripper.command(closed)
+        if self.recorder is not None:
+            self.recorder.event("grip_command", closed=closed)
         start = time.monotonic()
         time.sleep(0.1)
         while time.monotonic() - start < GRIP_TIMEOUT_S:
             reading = self.gripper.reading()
+            if self.recorder is not None:
+                self.recorder.event("grip_poll", reading=reading, force_n=self.force())
             if reading.fault:
                 raise RuntimeError(f"gripper fault: {reading.fault}")
             if reading.motion in ("at target", "contact while closing", "contact while opening", "idle"):
-                return float(reading.position)
+                return float(reading.position), str(reading.motion)
             time.sleep(0.02)
         raise RuntimeError("the gripper did not stop within its timeout")
 
@@ -246,6 +390,7 @@ class RealFacade(MoveJFacade):
         self.real_accel = float(accel_deg_s2)
         self.contact_n = float(contact_n)
         self.confirm = confirm
+        self.closed_on_air = False
         self.rested_at = time.monotonic()
         base = np.eye(4)
         base[:3, 3] = -cell.WORK_IN_BASE + [0.0, 0.0, cell.SURFACE_Z]
@@ -275,8 +420,13 @@ class RealFacade(MoveJFacade):
     def _set_gripper(self, fraction: float, arm_id: int = 0) -> None:
         super()._set_gripper(fraction, arm_id)  # the twin's jaws, which robot.* reads the command back from
         if not self.hw.dry_run:
-            closed = self.hw.grip(1.0 - float(fraction))
-            print(f"gripper -> {1.0 - fraction:.2f} closed; stopped at {closed:.3f}")
+            self._record_frame("grip_before")
+            closed, how = self.hw.grip(1.0 - float(fraction))
+            self._record_frame("grip_after")
+            # Shut to its target on nothing: say so outright. A 16 mm plug housing
+            # stops the jaws only ~0.07 of the stroke short of where air does.
+            self.closed_on_air = fraction < 0.5 and how == "at target"
+            print(f"gripper -> {1.0 - fraction:.2f} closed; stopped at {closed:.3f} ({how})")
 
     def set_grip(self, fraction: float, *, ramp_steps: int = 1, settle_steps: int = 0, arm_id: int = 0) -> None:
         """One motion, not a ramp: the Robotiq ramps for itself, and each step would wait on the serial line."""
@@ -290,16 +440,38 @@ class RealFacade(MoveJFacade):
         if not self.hw.dry_run:
             # The real jaws, as GaP's open fraction: only they know whether a cube is between them.
             joints = np.asarray(out["robot_joint_pos_0"], dtype=np.float64).copy()
-            joints[-1] = 1.0 - float(self.hw.gripper.position())
+            # Read as fully shut when the Robotiq reported no contact, so a grip
+            # check's threshold cannot mistake air for a thin part.
+            joints[-1] = 0.0 if self.closed_on_air else 1.0 - float(self.hw.gripper.position())
             out["robot_joint_pos_0"] = joints
         return out
 
+    def _record_frame(self, tag: str, frame=None, q=None) -> None:
+        """Save a wrist frame, posed, if the run records."""
+        rec = self.hw.recorder
+        if rec is None:
+            return
+        frame = frame if frame is not None else self.hw.frame_after(time.monotonic() - 0.05)
+        q = q if q is not None else self.hw.q()
+        T_flange = self.hw.fk(q)
+        rec.frame(
+            tag,
+            frame,
+            q=q,
+            T_world_cam=self.T_world_base @ T_flange @ self.hw.T_flange_cam,
+            flange_work=cell.base_to_work(T_flange[:3, 3]),
+        )
+
     def _observation(self, *, refresh_cameras: bool = False, obs=None, body_q=None):
         out = super()._observation(refresh_cameras=refresh_cameras, obs=obs, body_q=body_q)
-        if "wrist" not in out:
+        if "wrist" not in out or not refresh_cameras:
+            # Only the graph's own look (``get_observation``) asks for cameras; the
+            # per-step snapshot does not, and fetching a real frame there waited on
+            # the camera every control step (and recorded 1077 frames in one run).
             return out
         frame = self.hw.frame_after(self.rested_at + SETTLE_S)
         q = self.hw.q()
+        self._record_frame("observe", frame, q)
         intr = self.hw.camera.intrinsics()
         from robosimstudio.core.math import quat_xyzw_to_wxyz, xform_from_matrix
 
