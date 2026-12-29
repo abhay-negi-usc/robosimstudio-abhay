@@ -1,0 +1,272 @@
+#usda 1.0
+(
+    defaultPrim = "RootNode"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "RootNode"
+{
+    def "Looks"
+    {
+        def Material "case"
+        {
+            token outputs:surface.connect = </RootNode/Looks/case/surface.outputs:surface>
+
+            def Shader "surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.21, 0.21, 0.22)
+                float inputs:metallic = 0.3
+                float inputs:roughness = 0.55
+                token outputs:surface
+            }
+        }
+
+        def Material "glass"
+        {
+            token outputs:surface.connect = </RootNode/Looks/glass/surface.outputs:surface>
+
+            def Shader "surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.1, 0.09, 0.085)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.08
+                token outputs:surface
+            }
+        }
+
+        def Material "handle"
+        {
+            token outputs:surface.connect = </RootNode/Looks/handle/surface.outputs:surface>
+
+            def Shader "surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.3, 0.8, 0.88)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.7
+                token outputs:surface
+            }
+        }
+
+        def Material "inside"
+        {
+            token outputs:surface.connect = </RootNode/Looks/inside/surface.outputs:surface>
+
+            def Shader "surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.05, 0.05, 0.055)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.8
+                token outputs:surface
+            }
+        }
+
+        def Material "ams"
+        {
+            token outputs:surface.connect = </RootNode/Looks/ams/surface.outputs:surface>
+
+            def Shader "surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.8, 0.8, 0.81)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.5
+                token outputs:surface
+            }
+        }
+    }
+
+    def "Geometry"
+    {
+        def Xform "case" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        )
+        {
+            float physics:mass = 20
+
+            def Mesh "back" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/case>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.389, -0.1945, 0), (-0.389, -0.1945, 0.462), (-0.389, 0.1945, 0), (-0.389, 0.1945, 0.462), (-0.299, -0.1945, 0), (-0.299, -0.1945, 0.462), (-0.299, 0.1945, 0), (-0.299, 0.1945, 0.462)]
+            }
+
+            def Mesh "wall_hinge_side" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/case>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.389, -0.1945, 0), (-0.389, -0.1945, 0.462), (-0.389, -0.1595, 0), (-0.389, -0.1595, 0.462), (0, -0.1945, 0), (0, -0.1945, 0.462), (0, -0.1595, 0), (0, -0.1595, 0.462)]
+            }
+
+            def Mesh "wall_handle_side" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/case>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.389, 0.1495, 0), (-0.389, 0.1495, 0.462), (-0.389, 0.1945, 0), (-0.389, 0.1945, 0.462), (0, 0.1495, 0), (0, 0.1495, 0.462), (0, 0.1945, 0), (0, 0.1945, 0.462)]
+            }
+
+            def Mesh "lid" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/case>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.389, -0.1945, 0.46), (-0.389, -0.1945, 0.462), (-0.389, 0.1945, 0.46), (-0.389, 0.1945, 0.462), (0, -0.1945, 0.46), (0, -0.1945, 0.462), (0, 0.1945, 0.46), (0, 0.1945, 0.462)]
+            }
+
+            def Mesh "post_hinge_side" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/case>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.034, -0.1945, 0), (-0.034, -0.1945, 0.462), (-0.034, -0.1525, 0), (-0.034, -0.1525, 0.462), (0, -0.1945, 0), (0, -0.1945, 0.462), (0, -0.1525, 0), (0, -0.1525, 0.462)]
+            }
+
+            def Mesh "post_handle_side" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/case>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.034, 0.1525, 0), (-0.034, 0.1525, 0.462), (-0.034, 0.1945, 0), (-0.034, 0.1945, 0.462), (0, 0.1525, 0), (0, 0.1525, 0.462), (0, 0.1945, 0), (0, 0.1945, 0.462)]
+            }
+
+            def Mesh "sill" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/case>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.034, -0.1945, 0), (-0.034, -0.1945, 0.053), (-0.034, 0.1945, 0), (-0.034, 0.1945, 0.053), (0, -0.1945, 0), (0, -0.1945, 0.053), (0, 0.1945, 0), (0, 0.1945, 0.053)]
+            }
+
+            def Mesh "top_bar" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/case>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.034, -0.1945, 0.389), (-0.034, -0.1945, 0.462), (-0.034, 0.1945, 0.389), (-0.034, 0.1945, 0.462), (0, -0.1945, 0.389), (0, -0.1945, 0.462), (0, 0.1945, 0.389), (0, 0.1945, 0.462)]
+            }
+
+            def Mesh "floor" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/inside>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.389, -0.1945, 0), (-0.389, -0.1945, 0.053), (-0.389, 0.1945, 0), (-0.389, 0.1945, 0.053), (-0.034, -0.1945, 0), (-0.034, -0.1945, 0.053), (-0.034, 0.1945, 0), (-0.034, 0.1945, 0.053)]
+            }
+
+            def Mesh "chamber_back" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/inside>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.299, -0.1595, 0.053), (-0.299, -0.1595, 0.389), (-0.299, 0.1495, 0.053), (-0.299, 0.1495, 0.389), (-0.295, -0.1595, 0.053), (-0.295, -0.1595, 0.389), (-0.295, 0.1495, 0.053), (-0.295, 0.1495, 0.389)]
+            }
+
+            def Mesh "ams" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/ams>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(-0.3342, -0.18415, 0.462), (-0.3342, -0.18415, 0.686), (-0.3342, 0.18415, 0.462), (-0.3342, 0.18415, 0.686), (-0.0548, -0.18415, 0.462), (-0.0548, -0.18415, 0.686), (-0.0548, 0.18415, 0.462), (-0.0548, 0.18415, 0.686)]
+            }
+        }
+
+        def Xform "door" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        )
+        {
+            point3f physics:centerOfMass = (0.012, 0, 0.2105)
+            float3 physics:diagonalInertia = (0.0228425, 0.0126089, 0.0102464)
+            float physics:mass = 1.2
+
+            def Mesh "glass" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/glass>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(0.008, -0.16, 0.033), (0.008, -0.16, 0.388), (0.008, 0.16, 0.033), (0.008, 0.16, 0.388), (0.016, -0.16, 0.033), (0.016, -0.16, 0.388), (0.016, 0.16, 0.033), (0.016, 0.16, 0.388)]
+            }
+
+            def Mesh "handle_foot" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+                rel material:binding = </RootNode/Looks/handle>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(0.016, 0.128, 0.219), (0.016, 0.128, 0.229), (0.016, 0.156, 0.219), (0.016, 0.156, 0.229), (0.066, 0.128, 0.219), (0.066, 0.128, 0.229), (0.066, 0.156, 0.219), (0.066, 0.156, 0.229)]
+            }
+
+            def Mesh "handle" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [24, 24, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 0, 1, 25, 24, 1, 2, 26, 25, 2, 3, 27, 26, 3, 4, 28, 27, 4, 5, 29, 28, 5, 6, 30, 29, 6, 7, 31, 30, 7, 8, 32, 31, 8, 9, 33, 32, 9, 10, 34, 33, 10, 11, 35, 34, 11, 12, 36, 35, 12, 13, 37, 36, 13, 14, 38, 37, 14, 15, 39, 38, 15, 16, 40, 39, 16, 17, 41, 40, 17, 18, 42, 41, 18, 19, 43, 42, 19, 20, 44, 43, 20, 21, 45, 44, 21, 22, 46, 45, 22, 23, 47, 46, 23, 0, 24, 47]
+                rel material:binding = </RootNode/Looks/handle>
+                uniform token physics:approximation = "convexHull"
+                point3f[] points = [(0.066, 0.142, 0.229), (0.06552296, 0.14562346, 0.229), (0.06412435, 0.149, 0.229), (0.061899494, 0.1518995, 0.229), (0.059, 0.15412435, 0.229), (0.055623468, 0.15552296, 0.229), (0.052, 0.156, 0.229), (0.048376534, 0.15552296, 0.229), (0.045, 0.15412435, 0.229), (0.042100504, 0.1518995, 0.229), (0.039875645, 0.149, 0.229), (0.038477037, 0.14562346, 0.229), (0.038, 0.142, 0.229), (0.038477037, 0.13837653, 0.229), (0.039875645, 0.135, 0.229), (0.042100504, 0.13210051, 0.229), (0.045, 0.12987565, 0.229), (0.048376534, 0.12847704, 0.229), (0.052, 0.128, 0.229), (0.055623468, 0.12847704, 0.229), (0.059, 0.12987565, 0.229), (0.061899494, 0.13210051, 0.229), (0.06412435, 0.135, 0.229), (0.06552296, 0.13837653, 0.229), (0.066, 0.142, 0.279), (0.06552296, 0.14562346, 0.279), (0.06412435, 0.149, 0.279), (0.061899494, 0.1518995, 0.279), (0.059, 0.15412435, 0.279), (0.055623468, 0.15552296, 0.279), (0.052, 0.156, 0.279), (0.048376534, 0.15552296, 0.279), (0.045, 0.15412435, 0.279), (0.042100504, 0.1518995, 0.279), (0.039875645, 0.149, 0.279), (0.038477037, 0.14562346, 0.279), (0.038, 0.142, 0.279), (0.038477037, 0.13837653, 0.279), (0.039875645, 0.135, 0.279), (0.042100504, 0.13210051, 0.279), (0.045, 0.12987565, 0.279), (0.048376534, 0.12847704, 0.279), (0.052, 0.128, 0.279), (0.055623468, 0.12847704, 0.279), (0.059, 0.12987565, 0.279), (0.061899494, 0.13210051, 0.279), (0.06412435, 0.135, 0.279), (0.06552296, 0.13837653, 0.279)]
+            }
+        }
+    }
+
+    def "Joints"
+    {
+        def PhysicsRevoluteJoint "door_hinge"
+        {
+            uniform token physics:axis = "Z"
+            rel physics:body0 = </RootNode/Geometry/case>
+            rel physics:body1 = </RootNode/Geometry/door>
+            point3f physics:localPos0 = (0.008, -0.16, 0.2105)
+            point3f physics:localPos1 = (0.008, -0.16, 0.2105)
+            quatf physics:localRot0 = (0, 1, 0, 0)
+            quatf physics:localRot1 = (0, 1, 0, 0)
+            float physics:lowerLimit = 0
+            float physics:upperLimit = 95
+        }
+    }
+}
+
