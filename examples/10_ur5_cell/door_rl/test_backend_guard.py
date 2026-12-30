@@ -132,7 +132,7 @@ def uncalibrated(ckpt: str) -> None:
     ctx = L.context({"base": L.CameraPose(T_base_cam=np.eye(4), calibrated=False, source="estimate")})
     ctx.intrinsics["base"] = ctx.intrinsics["wrist"]
     be = B.DoorBackend(
-        checkpoint=ckpt,
+        tasks=L.tasks(ckpt),
         printer={"x": 0.9179, "y": -0.1958, "yaw_deg": 171.43},
         cameras={"wrist": {}, "base": {}},
         clearance_m=None,
@@ -158,7 +158,7 @@ def missing_ft(ckpt: str) -> None:
         for k in none:
             setattr(ctx, k, None)
         be = B.DoorBackend(
-            checkpoint=ckpt,
+            tasks=L.tasks(ckpt),
             printer={"x": 0.9179, "y": -0.1958, "yaw_deg": 171.43},
             cameras={"wrist": {}},
             clearance_m=None,
@@ -180,25 +180,57 @@ def guard_time() -> None:
     )
     rng = np.random.default_rng(0)
     qs = np.radians(rng.uniform([-60, -160, -150, -200, 40, -90], [20, -30, -40, 60, 260, 80], (400, 6)))
-    for age, label in (
-        (0.0, "door just seen (band 1 point)"),
-        (0.05, "age 0.05 s"),
-        (1.0, "door unseen 1 s (band 100 deg)"),
-        (30.0, "unseen 30 s (the whole 0-120 band)"),
+    worst = 0.0
+    for cells, label in (
+        (np.array([30.0]), "the door at one angle"),
+        (RT.DOOR_CELLS[(RT.DOOR_CELLS >= 25.0) & (RT.DOOR_CELLS <= 45.0)], "anywhere over 20 deg"),
+        (RT.DOOR_CELLS, "anywhere 0-106 deg (a closer, unseen)"),
     ):
-        be._door = (30.0, be.now() - age)
+        be._guard = cells
         ts = []
         for q in qs:
             t = time.perf_counter()
             be.clearance_guard(q)
             ts.append(time.perf_counter() - t)
         ts = np.array(ts) * 1e3
-        print(f"  {label:36s} median {np.median(ts):.3f} ms  p99 {np.percentile(ts, 99):.3f}  max {ts.max():.3f}")
-    worst = ts.max()
+        worst = max(worst, ts.max())
+        print(f"  {label:38s} median {np.median(ts):.3f} ms  p99 {np.percentile(ts, 99):.3f}  max {ts.max():.3f}")
     check("worst case well under a tick (8 ms)", worst < 2.0, f"{worst:.2f} ms")
-    be._door = (0.0, be.now())
-    v = be.clearance_guard(np.radians([-19.49, -42.49, -91.12, -72.28, 93.36, -3.33]))
+    start = np.radians([-19.49, -42.49, -91.12, -72.28, 93.36, -3.33])
+    be.begin(L.observation(be, start, 0.0, L.T0))
+    check("an opener's guard starts on the shut door", be._guard.max() <= RT.SIGHT_ERR_DEG + RT.POSE_ERR_DEG)
+    v = be.clearance_guard(start)
     check("the start pose is clear of the printer", v is None, "" if v is None else str(v.detail))
+
+    print(
+        "where the door may be (the infer thread, once a step), the hand going from the start pose to 30 mm before the handle:"
+    )
+    p0, R0 = RT.tcp_pose(start[None])
+    goal = be.runner.printer.to_base(RT.HANDLE_LOCAL + np.array([0.03, 0.0, 0.0]))  # out from the glass
+    path, q = [], start.copy()
+    for p in p0[0] + np.linspace(0.0, 1.0, int(np.ceil(np.linalg.norm(goal - p0[0]) / 0.025)) + 1)[1:, None] * (
+        goal - p0[0]
+    ):
+        for _ in range(10):  # the TCP on a straight line, 25 mm a step (the policy's 0.25 m/s)
+            q = RT.ik_pose(q[None], p[None], R0)[0]
+        path.append(q)
+    path = np.array(path)
+    ts = []
+    for k, q in enumerate(path):
+        nxt = path[min(k + 1, len(path) - 1)]
+        t = time.perf_counter()
+        be._follow(q, 0.0)
+        be._plan(q, 0.0, np.stack([q, nxt, nxt, nxt]), [0.6] * 4)  # the gripper may close on the way
+        ts.append(time.perf_counter() - t)
+    ts = np.array(ts) * 1e3
+    touch = be.sweep.contacts(path[-1:], 0.0, 0.0)[0].touch
+    print(
+        f"  follow + plan a step: median {np.median(ts):.1f} ms  max {ts.max():.1f}; the door may be at {be._span.ranges()}"
+    )
+    check("well inside the policy's step (100 ms)", ts.max() < 40.0, f"{ts.max():.1f} ms")
+    check("the hand reaches the door's bounds", touch[: RT.DOOR_CELLS.searchsorted(10.0)].any())
+    # the hand's bounds reach the glass: the door may be anywhere up to its solid parts, never past them
+    check("the shut door stays near shut", not be._span.may[RT.DOOR_CELLS > 10.0].any(), str(be._span.ranges()))
 
 
 def sim_true_sightings(ckpt: str, n: int, steps: int, exact: bool) -> None:

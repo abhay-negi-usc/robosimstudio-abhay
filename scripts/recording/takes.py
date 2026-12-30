@@ -568,6 +568,7 @@ FINAL = (
     policy("examples/07_policies/01_check_and_retry.py"),
     policy("examples/07_policies/02_without_privilege.py"),
     policy("examples/10_ur5_cell/00_sim_pick_place.py"),
+    policy("examples/10_ur5_cell/01_sim_usb_pick_place.py", needs=("superdex",)),
 )
 
 
@@ -2899,6 +2900,7 @@ TAKES: tuple[Take, ...] = (
 KEPT: dict[str, str] = {
     "05_studio/01_render": "opens no page: it path traces a still and a video, which is what its clip shows",
     "07_policies/03_many_worlds": "opens no page: a fleet run of every world at once, filmed as a grid of tiles",
+    "03_materials/15_magnetic_plate": "opens no page: a robotless table of pad forces; its clip is world 0 rendered headless",
     "live/live_page": "the live page rebuilding on a save of scene.py: a file being edited, not a scene being driven",
 }
 """Clips no take films, each with why its existing file stands. Keyed like :attr:`Take.key`."""
